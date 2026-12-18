@@ -208,6 +208,16 @@ type Recovery interface {
 	Recovery(context.Context) error
 }
 
+// PlanSearchRepairer is implemented by stores that update a Plan and its search entry separately, so a write that
+// fails part way can leave the search entry behind the Plan.
+type PlanSearchRepairer interface {
+	// RepairPlanSearch makes the search entry for the Plan match the Plan, which must have been read from storage
+	// (under its execution claim, such as when Cancel finds a Plan that is already final, or during startup
+	// recovery). It must not change the stored Plan. It is idempotent: an entry that already matches is not
+	// rewritten. An error means the entry may still be stale, and is returned to the caller.
+	RepairPlanSearch(context.Context, *workflow.Plan) error
+}
+
 // RecoveredRunning is a Vault whose Recovery already found the Plans that are Running, so startup recovery can use
 // them instead of running a Search. Not all Vaults implement this.
 type RecoveredRunning interface {

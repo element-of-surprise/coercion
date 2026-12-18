@@ -1256,7 +1256,9 @@ func TestPlanPostChecks(t *testing.T) {
 			name: "Success: Cont and Post checks succeed",
 			plan: func() *workflow.Plan {
 				p := &workflow.Plan{}
+				// The drained loop ran its first pass.
 				p.ContChecks = &workflow.Checks{}
+				p.ContChecks.State.Set(workflow.State{Status: workflow.Completed})
 				c := &workflow.Checks{Actions: []*workflow.Action{{Name: "success"}}}
 				c.State.Set(workflow.State{})
 				p.PostChecks = c
@@ -2029,15 +2031,119 @@ func TestRunContChecksStopped(t *testing.T) {
 	}
 }
 
-// TestAfter is also a regression test: after waited with !r.OK(), so a timer that had fired by the time the Context
+// TestRunContChecksStoppedBeforeStart is a regression test. runContChecks ran its first pass, detached from its
+// Context, even when it was stopped before it started, so a worker queued behind a stop launched plugin work that no
+// drain waited for.
+func TestRunContChecksStoppedBeforeStart(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var calls atomic.Int64
+	s := &States{
+		testChecksRunner: func(ctx context.Context, checks *workflow.Checks) error {
+			calls.Add(1)
+			return nil
+		},
+	}
+	results := make(chan error, 1)
+	s.runContChecks(ctx, &workflow.Checks{Delay: time.Nanosecond}, results)
+
+	if got := calls.Load(); got != 0 {
+		t.Errorf("TestRunContChecksStoppedBeforeStart: got %d passes, want 0", got)
+	}
+	if err, ok, closed := chans.TryGet(results); !closed {
+		t.Errorf("TestRunContChecksStoppedBeforeStart: got result %v (received %v), want a closed channel with nothing sent", err, ok)
+	}
+}
+
+// TestFirstContPassOnDrain tests that a success-path drain whose ContChecks loop was stopped before its first pass runs
+// that pass itself, so checks of a finished block or Plan have run once, and that a failure of that pass fails them.
+func TestFirstContPassOnDrain(t *testing.T) {
+	t.Parallel()
+
+	states := &States{}
+
+	tests := []struct {
+		name string
+		// plan drains the Plan's ContChecks in PlanPostChecks; otherwise a block's in BlockEnd.
+		plan bool
+		fail bool
+
+		wantErr   bool
+		wantBlock workflow.Status
+	}{
+		{name: "Success: BlockEnd runs the block's first ContChecks pass", wantBlock: workflow.Completed},
+		{name: "Error: BlockEnd fails the block when that pass fails", fail: true, wantErr: true, wantBlock: workflow.Failed},
+		{name: "Success: PlanPostChecks runs the Plan's first ContChecks pass", plan: true},
+		{name: "Error: PlanPostChecks fails the Plan when that pass fails", plan: true, fail: true, wantErr: true},
+	}
+
+	for _, test := range tests {
+		var calls atomic.Int64
+		s := &States{
+			store: &fakeUpdater{},
+			testChecksRunner: func(ctx context.Context, checks *workflow.Checks) error {
+				calls.Add(1)
+				if test.fail {
+					checks.State.Set(workflow.State{Status: workflow.Failed})
+					return fmt.Errorf("ContChecks failed")
+				}
+				checks.State.Set(workflow.State{Status: workflow.Completed})
+				return nil
+			},
+		}
+		checks := &workflow.Checks{ID: workflow.NewV7(), Delay: time.Hour}
+		checks.State.Set(workflow.State{})
+
+		// The loop is stopped before its first pass, as when a worker is queued behind the stop.
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		results := make(chan error, 1)
+		s.runContChecks(ctx, checks, results)
+
+		plan := &workflow.Plan{ID: workflow.NewV7()}
+		plan.State.Set(workflow.State{Status: workflow.Running})
+		b := &workflow.Block{ID: workflow.NewV7(), Name: "block"}
+		b.State.Set(workflow.State{Status: workflow.Running})
+		plan.Blocks = []*workflow.Block{b}
+
+		req := statemachine.Request[Data]{Ctx: t.Context(), Data: Data{Plan: plan}}
+		if test.plan {
+			plan.ContChecks = checks
+			req.Data.contCheckResult = results
+			req.Data.contCancel = cancel
+			req = s.PlanPostChecks(req)
+		} else {
+			b.ContChecks = checks
+			req.Data.blocks = []block{{block: b, contCheckResult: results, contCancel: cancel}}
+			req = s.BlockEnd(req)
+			if test.wantErr && methodName(req.Next) != methodName(states.PlanDeferredActions) {
+				t.Errorf("TestFirstContPassOnDrain(%s): got next %v, want PlanDeferredActions", test.name, methodName(req.Next))
+			}
+			if got := b.State.Get().Status; got != test.wantBlock {
+				t.Errorf("TestFirstContPassOnDrain(%s): got block %v, want %v", test.name, got, test.wantBlock)
+			}
+		}
+
+		if got := calls.Load(); got != 1 {
+			t.Errorf("TestFirstContPassOnDrain(%s): got %d passes, want 1", test.name, got)
+		}
+		if (req.Data.err != nil) != test.wantErr {
+			t.Errorf("TestFirstContPassOnDrain(%s): got err == %v, want err == %v", test.name, req.Data.err, test.wantErr)
+		}
+	}
+}
+
+// TestDelay is also a regression test: the delay waited with !r.OK(), so a timer that had fired by the time the Context
 // was done counted as the delay passing, and the block went on to run after its Context ended.
-func TestAfter(t *testing.T) {
+func TestDelay(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
 		name string
 		d    time.Duration
-		// cancelled runs after with a Context that is already done. The run is repeated, since the bug only showed when
+		// cancelled runs delay with a Context that is already done. The run is repeated, since the bug only showed when
 		// the timer had fired before after looked at it.
 		cancelled bool
 		wantErr   bool
@@ -2077,14 +2183,14 @@ func TestAfter(t *testing.T) {
 			if test.cancelled {
 				cancel()
 			}
-			err := after(ctx, test.d)
+			err := (&States{}).delay(ctx, test.d, nil)
 			cancel()
 
 			switch {
 			case err == nil && test.wantErr:
-				t.Errorf("TestAfter(%s): run %d: got err == nil, want err != nil", test.name, i)
+				t.Errorf("TestDelay(%s): run %d: got err == nil, want err != nil", test.name, i)
 			case err != nil && !test.wantErr:
-				t.Errorf("TestAfter(%s): run %d: got err == %s, want err == nil", test.name, i, err)
+				t.Errorf("TestDelay(%s): run %d: got err == %s, want err == nil", test.name, i, err)
 			}
 			if t.Failed() {
 				break

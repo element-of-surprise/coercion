@@ -79,7 +79,8 @@ func (u objectUpdater) UpdateChanges(ctx context.Context, plan *workflow.Plan, b
 }
 
 // writeItems writes items in one transaction, so their order does not matter. A transaction that fails on a lock conflict
-// is retried.
+// is retried. The transaction is not interrupted when ctx ends, and it has committed or rolled back by the time
+// writeItems returns, so a write never lands after it returns and a Read made then shows its outcome.
 func (u objectUpdater) writeItems(ctx context.Context, items []walk.Item) error {
 	return retryLocked(context.WithoutCancel(ctx), lockBackoff, func() error { return u.writeOnce(ctx, items) })
 }

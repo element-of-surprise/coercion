@@ -131,6 +131,7 @@ require (
 
 tool (
 	github.com/gostdlib/base/values/generators/stringer
+	github.com/gostdlib/base/values/generators/union
 	github.com/johnsiilver/stringer
 	golang.org/x/tools/cmd/stringer
 )

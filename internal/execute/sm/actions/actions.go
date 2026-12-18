@@ -15,6 +15,7 @@ import (
 	"github.com/gostdlib/base/retry/exponential"
 	"github.com/gostdlib/base/statemachine"
 	"github.com/gostdlib/base/telemetry/log"
+	"github.com/gostdlib/base/values/chans"
 	"github.com/gostdlib/base/values/generics/result"
 )
 
@@ -29,9 +30,61 @@ type Data struct {
 
 	// plugin is the plugin to run. This is set by the GetPlugin state.
 	plugin plugins.Plugin
+	// interrupted is set when an interrupt (see WithInterrupt) stopped the action before it finished. End records it
+	// Cancelled rather than Failed.
+	interrupted bool
 	// err is the error that occurred during the state machine. As all states must
 	// call the End state, this is the error that will be returned.
 	err error
+}
+
+// ErrInterrupted is wrapped by the error of an action that an interrupt stopped (see WithInterrupt). The action is
+// Cancelled, not Failed: it was stopped on purpose, not by a failure of its plugin.
+var ErrInterrupted = errors.New("action interrupted by a cancellation request")
+
+// interruptMsg is the message of the attempt an interrupt cut short. Set here to syncronize changes with test code.
+const interruptMsg = "plugin execution interrupted by a cancellation request"
+
+type interruptKey struct{}
+
+// WithInterrupt returns a copy of ctx under which an action stops when interrupt closes. Only checks that a
+// cancellation request may interrupt run under it: sequence actions and deferred work never do. An interrupt is a
+// value, so it survives context.WithoutCancel, and it does not end ctx.
+//
+// An interrupted action ends Cancelled, and its error wraps ErrInterrupted. Its attempt in flight has its Context
+// cancelled and is recorded with the interruption as its error, written with the action's Cancelled state; a
+// cooperative plugin stops, and one that ignores its Context is no longer waited for. No further attempt starts,
+// including after a wait between retries that the interrupt cuts short. An attempt that ended before the interrupt,
+// with a response or by timing out, keeps its result, and an action that already failed for good, permanently or with
+// the last attempt its retries allow, stays Failed. A nil interrupt returns ctx.
+func WithInterrupt(ctx context.Context, interrupt <-chan struct{}) context.Context {
+	if interrupt == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, interruptKey{}, interrupt)
+}
+
+// WithoutInterrupt detaches a new run from the caller's check interrupt, preserving unrelated context values.
+func WithoutInterrupt(ctx context.Context) context.Context {
+	if interruptOf(ctx) == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, interruptKey{}, (<-chan struct{})(nil))
+}
+
+// interruptOf returns the interrupt WithInterrupt put on ctx, or nil if there is none.
+func interruptOf(ctx context.Context) <-chan struct{} {
+	ch, _ := ctx.Value(interruptKey{}).(<-chan struct{})
+	return ch
+}
+
+// closed reports whether ch is closed. A nil ch never is.
+func closed(ch <-chan struct{}) bool {
+	if ch == nil {
+		return false
+	}
+	_, _, closed := chans.TryGet(ch)
+	return closed
 }
 
 type nower func() time.Time
@@ -96,25 +149,63 @@ func (r Runner) GetPlugin(req statemachine.Request[Data]) statemachine.Request[D
 	return req
 }
 
-// Execute runs the action using the plugin and writes the result to the store. This
-// function will retry the action based on the plugin's retry policy.
+// Execute runs the plugin with its retry policy. An interrupt stops a check's attempts.
 func (r Runner) Execute(req statemachine.Request[Data]) statemachine.Request[Data] {
 	action := req.Data.Action
-	plugin := req.Data.plugin
-	writer := req.Data.Updater
-
 	backoff := exponential.Must(
 		exponential.New(exponential.WithPolicy(req.Data.plugin.RetryPolicy())),
 	)
 
-	req.Data.err = backoff.Retry(
-		req.Ctx,
-		func(ctx context.Context, record exponential.Record) error {
-			return r.exec(ctx, action, plugin, writer)
+	interrupt := interruptOf(req.Ctx)
+	// The interrupt ends the retries' Context too, so it cuts a wait between attempts short. Attempts and their writes
+	// use req.Ctx, so the interrupt never keeps the action's state from being written.
+	retryCtx, stop := interruptible(req.Ctx, interrupt)
+	defer stop()
+
+	err := backoff.Retry(
+		retryCtx,
+		func(context.Context, exponential.Record) error {
+			return r.exec(req.Ctx, req.Data)
 		},
 	)
+	// The interrupt is told apart by what ended the action, not by whether it has closed since: exec reports one that
+	// stopped an attempt, and the retries' Context records one that ended a wait between attempts as its cause.
+	if errors.Is(err, exponential.ErrRetryCanceled) && errors.Is(context.Cause(retryCtx), ErrInterrupted) {
+		// A wait follows every retryable failure, even the last one the action's retries allow, so the interrupt can
+		// end one the action would only have left to report it failed for good. That genuine failure wins over the
+		// interrupt, as recovery settles it (see fixAction). A wait before an attempt that was still allowed is where
+		// the interrupt stopped the action.
+		if attempts := action.Attempts.Get(); len(attempts) > action.Retries {
+			err = errExhausted(req.Ctx, action, attempts)
+		} else {
+			err = errInterrupted(req.Ctx, action)
+		}
+	}
+	req.Data.interrupted = errors.Is(err, ErrInterrupted)
+	req.Data.err = err
 	req.Next = r.End
 	return req
+}
+
+// interruptible ends the backoff when a check is interrupted, with ErrInterrupted as the cause.
+func interruptible(ctx context.Context, interrupt <-chan struct{}) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	release := func() { cancel(nil) }
+	if interrupt == nil {
+		return ctx, release
+	}
+	// The default pool refuses the job only when ctx is already done, when there is nothing left to end.
+	context.Pool(ctx).Default().Submit(
+		ctx,
+		func() {
+			select {
+			case <-interrupt:
+				cancel(ErrInterrupted)
+			case <-ctx.Done():
+			}
+		},
+	)
+	return ctx, release
 }
 
 // End marks the end of the action and handles writing the final state to the store.
@@ -124,9 +215,13 @@ func (r Runner) End(req statemachine.Request[Data]) statemachine.Request[Data] {
 	updater := req.Data.Updater
 
 	state := action.State.Get()
-	state.Status = workflow.Completed
-	if req.Data.err != nil {
+	switch {
+	case req.Data.interrupted:
+		state.Status = workflow.Cancelled
+	case req.Data.err != nil:
 		state.Status = workflow.Failed
+	default:
+		state.Status = workflow.Completed
 	}
 	state.End = r.now()
 	action.State.Set(state)
@@ -151,44 +246,62 @@ func unexpectedTypeMsg(plugin plugins.Plugin, got, want any) string {
 // exec runs the action once using the plugin and writes the result to the store, unless the action
 // has exceeded the maximum number of retries. In that case, it returns a permanent error that wraps the last
 // attempt's error.
-func (r Runner) exec(ctx context.Context, action *workflow.Action, plugin plugins.Plugin, updater storage.ActionUpdater) error {
+//
+// If ctx carries an interrupt (see WithInterrupt) that has closed, no attempt starts. One that closes while the
+// attempt runs cuts it short: the attempt is recorded as interrupted, and the action is set Cancelled in the same
+// write, so a stored action never holds an interrupted attempt that could be read as a plugin failure. Either way exec
+// returns a permanent error that wraps ErrInterrupted.
+func (r Runner) exec(ctx context.Context, data Data) error {
+	action, plugin := data.Action, data.plugin
 	if attempts := action.Attempts.Get(); len(attempts) > action.Retries {
 		return errExhausted(ctx, action, attempts)
 	}
-
-	defer func() {
-		if err := updater.UpdateAction(ctx, action); err != nil {
-			log.Fatalf("failed to write Action: %v", err)
-		}
-	}()
+	interrupt := interruptOf(ctx)
+	if closed(interrupt) {
+		return errInterrupted(ctx, action)
+	}
 
 	attempt := workflow.Attempt{
 		Start: r.now(),
 	}
-	defer func() {
-		action.Attempts.Append(attempt)
-	}()
-
 	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), action.Timeout)
-	plugResp := run(runCtx, plugin, action.Req)
+	out := run(runCtx, plugin, action.Req, interrupt)
 	cancel()
 	attempt.End = r.now()
 
-	switch {
-	case plugResp.timeout:
+	var err error
+	switch out.Type() {
+	case outcomeTypeInterrupt:
+		attempt.Err = &plugins.Error{
+			Message:   interruptMsg,
+			Permanent: false,
+		}
+		state := action.State.Get()
+		state.Status = workflow.Cancelled
+		state.End = attempt.End
+		action.State.Set(state)
+		err = errInterrupted(ctx, action)
+	case outcomeTypeTimeout:
 		attempt.Err = &plugins.Error{
 			Message:   pluginTimeoutMsg,
 			Permanent: false,
 		}
-		return attempt.Err
+		err = attempt.Err
+	case outcomeTypeReply:
+		err = out.Reply().record(ctx, plugin, &attempt)
 	default:
-		attempt.Resp = plugResp.Resp
-		attempt.Err = plugResp.Err
+		return errors.E(ctx, errors.CatInternal, errors.TypeBug, fmt.Errorf("unknown attempt outcome %v: %w", out.Type(), errors.ErrPermanent))
 	}
+	action.Attempts.Append(attempt)
+	if writeErr := data.Updater.UpdateAction(ctx, action); writeErr != nil {
+		log.Fatalf("failed to write Action: %v", writeErr)
+	}
+	return err
+}
 
-	// We make sure the response is the expected type. If not, we return a permanent error.
-	// This case means the plugin is not behaving as expected and we should avoid conversion panics
-	// by not returning the junk they gave us.
+// record stores the plugin reply, rejecting a response that readers would not be able to decode.
+func (reply Reply) record(ctx context.Context, plugin plugins.Plugin, attempt *workflow.Attempt) error {
+	attempt.Resp, attempt.Err = reply.resp, reply.err
 	if attempt.Resp != nil {
 		expect := plugin.Response()
 		if !isType(attempt.Resp, expect) {
@@ -218,6 +331,12 @@ func errExhausted(ctx context.Context, action *workflow.Action, attempts []workf
 	return errors.ErrPlugin(ctx, fmt.Errorf("action(%s) exhausted %d retries: %w: %w", action.Name, action.Retries, errors.ErrPermanent, last))
 }
 
+// errInterrupted returns the permanent error for an action an interrupt stopped, so its retry stops. It wraps
+// ErrInterrupted.
+func errInterrupted(ctx context.Context, action *workflow.Action) error {
+	return errors.ErrPlugin(ctx, fmt.Errorf("action(%s): %w: %w", action.Name, ErrInterrupted, errors.ErrPermanent))
+}
+
 // errPermanent returns err marked permanent, so the retry of the action stops.
 func errPermanent(ctx context.Context, err *plugins.Error) error {
 	return errors.ErrPlugin(ctx, fmt.Errorf("%w: %w", errors.ErrPermanent, err))
@@ -230,38 +349,61 @@ func (r Runner) now() time.Time {
 	return r.nower().UTC()
 }
 
-type plugResp struct {
-	Resp    any
-	Err     *plugins.Error
-	timeout bool
+//go:generate go tool github.com/gostdlib/base/values/generators/union -n outcome -t Reply,Timeout,Interrupt -noAny -output attempt_outcome_union.go
+
+// Reply holds the result returned by the plugin itself.
+type Reply struct {
+	resp any
+	err  *plugins.Error
 }
 
-// run executes the plugin on the default pool and returns its response, or a response with timeout set if ctx is done
-// first. The default pool refuses work only when ctx is already done, so that is a timeout too.
+// Timeout means the attempt context ended before a reply.
+type Timeout struct{}
+
+// Interrupt means a cancellation request stopped the check.
+type Interrupt struct{}
+
+// run executes the plugin on the default pool and reports what ended the attempt. The default pool refuses work only
+// when ctx is already done, which counts as a timeout. On an interrupt the caller cancels ctx so the plugin can stop.
 //
 // The plugin runs on the default pool, never on a Limited pool ctx may carry: a Limited pool can be shared with (and
 // have its tokens held by) the parent sequence, which would starve the plugin until every attempt times out, and a
 // plugin that ignores ctx would hold a Limited slot forever.
-func run(ctx context.Context, plugin plugins.Plugin, req any) plugResp {
-	rv := result.New[plugResp]()
+func run(ctx context.Context, plugin plugins.Plugin, req any, interrupt <-chan struct{}) outcome {
+	rv := result.New[outcome]()
 	ok := context.Pool(ctx).Default().Submit(
 		ctx,
 		func() {
-			resp := plugResp{}
-			resp.Resp, resp.Err = plugin.Execute(ctx, req)
-			rv.Set(resp, nil)
+			var out outcome
+			resp, err := plugin.Execute(ctx, req)
+			out.SetReply(Reply{resp: resp, err: err})
+			rv.Set(out, nil)
 		},
 	)
+	var out outcome
 	if !ok {
-		return plugResp{timeout: true}
+		out.SetTimeout(Timeout{})
+		return out
+	}
+
+	select {
+	case <-interrupt:
+		// The attempt is classified by what ended it first: a response or a timeout that came with the interrupt
+		// still counts as the attempt's own end.
+		if !closed(rv.Done()) && ctx.Err() == nil {
+			out.SetInterrupt(Interrupt{})
+			return out
+		}
+	case <-rv.Done():
+	case <-ctx.Done():
 	}
 
 	// The worker always Sets a nil error, so an error here can only be the context ending first.
-	resp, err := rv.Wait(ctx)
+	out, err := rv.Wait(ctx)
 	if err != nil {
-		return plugResp{timeout: true}
+		out.SetTimeout(Timeout{})
 	}
-	return resp
+	return out
 }
 
 func isType(a, b any) bool {

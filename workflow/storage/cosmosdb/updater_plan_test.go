@@ -8,6 +8,8 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/data/azcosmos"
 	"github.com/element-of-surprise/coercion/workflow"
+	"github.com/element-of-surprise/coercion/workflow/storage"
+	"github.com/google/uuid"
 )
 
 func TestUpdatePlan(t *testing.T) {
@@ -78,4 +80,64 @@ func TestUpdatePlan(t *testing.T) {
 			t.Errorf("TestUpdatePlan(%s): got status %v, want %v", test.name, got.State.Get().Status, workflow.Running)
 		}
 	}
+}
+
+// TestUpdatePlanSearchSwarm tests that UpdatePlan keeps the swarm in the plan's search entry, so a plan stays
+// findable by status in its swarm as it runs and after it is cancelled.
+func TestUpdatePlanSearchSwarm(t *testing.T) {
+	t.Parallel()
+
+	const testSwarm = "test-swarm"
+
+	ctx := t.Context()
+	store := newFakeStorage(testReg)
+	mu := &sync.RWMutex{}
+	r := reader{mu: mu, swarm: testSwarm, client: store, reg: testReg}
+	other := reader{mu: mu, swarm: "other-swarm", client: store, reg: testReg}
+	c := creator{mu: mu, swarm: testSwarm, client: store, reader: r}
+	u := newUpdater(mu, testSwarm, store, &azcosmos.ItemOptions{})
+
+	p := NewTestPlan()
+	if err := c.Create(ctx, p); err != nil {
+		t.Fatalf("TestUpdatePlanSearchSwarm: Create: %s", err)
+	}
+
+	for _, status := range []workflow.Status{workflow.Running, workflow.Cancelled} {
+		state := p.State.Get()
+		state.Status = status
+		p.State.Set(state)
+		if err := u.UpdatePlan(ctx, p); err != nil {
+			t.Fatalf("TestUpdatePlanSearchSwarm(%v): UpdatePlan: %s", status, err)
+		}
+
+		for _, search := range []workflow.Status{workflow.Running, workflow.Cancelled} {
+			want := search == status
+			if got := searchFinds(t, r, search, p.ID); got != want {
+				t.Errorf("TestUpdatePlanSearchSwarm(%v): got Search(%v) found plan == %v, want %v", status, search, got, want)
+			}
+			if searchFinds(t, other, search, p.ID) {
+				t.Errorf("TestUpdatePlanSearchSwarm(%v): got Search(%v) in another swarm found plan, want it not found", status, search)
+			}
+		}
+	}
+}
+
+// searchFinds reports whether r's Search for plans with status returns plan id.
+func searchFinds(t *testing.T, r reader, status workflow.Status, id uuid.UUID) bool {
+	t.Helper()
+
+	results, err := r.Search(t.Context(), storage.Filters{ByStatus: []workflow.Status{status}})
+	if err != nil {
+		t.Fatalf("searchFinds: Search(%v): %s", status, err)
+	}
+	found := false
+	for res := range results {
+		if res.Err != nil {
+			t.Fatalf("searchFinds: Search(%v) result: %s", status, res.Err)
+		}
+		if res.Result.ID == id {
+			found = true
+		}
+	}
+	return found
 }

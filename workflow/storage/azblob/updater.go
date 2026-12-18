@@ -99,17 +99,14 @@ type planUpdater struct {
 	private.Storage
 }
 
-// UpdatePlan implements storage.PlanUpdater.UpdatePlan().
-// Updates only the planEntry blob (lightweight, IDs only) and metadata during execution.
-// Does NOT update the workflow.Plan object blob.
+// UpdatePlan publishes the versioned entry before the full Plan object. Only an unstarted Plan rewrites sub-objects.
+// A final Plan is never stored again as NotStarted or Running (see entryVersion).
 func (u planUpdater) UpdatePlan(ctx context.Context, plan *workflow.Plan) error {
 	u.mu.Lock(plan.ID)
 	defer u.mu.Unlock(plan.ID)
 
 	switch plan.State.Get().Status {
-	case workflow.NotStarted:
-		return u.uploader.uploadPlan(ctx, plan, uptCreate)
-	case workflow.Running:
+	case workflow.NotStarted, workflow.Running:
 		return u.uploader.uploadPlan(ctx, plan, uptUpdate)
 	}
 	return u.uploader.uploadPlan(ctx, plan, uptComplete)

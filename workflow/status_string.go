@@ -13,6 +13,7 @@ func _() {
 	_ = x[Completed-200]
 	_ = x[Failed-300]
 	_ = x[Stopped-400]
+	_ = x[Cancelled-500]
 }
 
 const (
@@ -21,6 +22,7 @@ const (
 	_Status_name_2 = "Completed"
 	_Status_name_3 = "Failed"
 	_Status_name_4 = "Stopped"
+	_Status_name_5 = "Cancelled"
 )
 
 func (i Status) String() string {
@@ -35,6 +37,8 @@ func (i Status) String() string {
 		return _Status_name_3
 	case i == 400:
 		return _Status_name_4
+	case i == 500:
+		return _Status_name_5
 	default:
 		return "Status(" + strconv.FormatInt(int64(i), 10) + ")"
 	}

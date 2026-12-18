@@ -37,6 +37,10 @@ const (
 	Failed Status = 300 // Failed
 	// Stopped represents an object that has been stopped by a user action.
 	Stopped Status = 400 // Stopped
+	// Cancelled represents an object that finished without running all of its work because its Plan was cancelled.
+	// It is a final status, like Completed, Failed and Stopped, and is not a failure: a cancelled Plan has the
+	// Reason FRUnknown. It is distinct from Stopped.
+	Cancelled Status = 500 // Cancelled
 )
 
 //go:generate stringer -type=FailureReason

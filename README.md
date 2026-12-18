@@ -343,6 +343,16 @@ if result.State.Status != workflow.Completed {
 }
 ```
 
+### Cancelling a Plan
+
+`ws.Cancel(ctx, id)` stops new sequences and blocks from starting and waits for the plan to finish. A nil error means the plan is **terminal in storage**. Use `ws.Wait(ctx, id)` to read its actual outcome. An already-terminal plan keeps its outcome; a submitted plan cancelled before `Start` becomes `Cancelled` without running anything.
+
+If a block runs one sequence at a time and the first of three sequences is running, that sequence finishes its remaining actions and normal retries. The other two stay `NotStarted`, and the next block never starts. Applicable cleanup runs. Cancellation alone selects only `Always` deferred-action batches. A real failure can still make the plan `Failed`; if the last block was fully executed, normal completion is still possible.
+
+Concurrent callers share the same result. A caller that times out stops waiting, not the cancellation. A storage error does not confirm the final write; retrying with the same ID is safe.
+
+The request exists only in memory. If the service restarts before the terminal write, ordinary recovery can start more work; call `Cancel` again. `Cancel` does not start recovery itself. If storage says `Running` but there is no local run, it returns an error wrapping `coercion.ErrNoLocalRun`; retry after recovery takes ownership. With `WithNoRecovery` it instead returns a permanent recovery-disabled error.
+
 ## Dealing With Failures
 
 Some workflows can have failures that you tolerate and do not stop the workflow. For example, if you are deploying to a cluster of machines, you may want to continue deploying to the other machines even if one fails.

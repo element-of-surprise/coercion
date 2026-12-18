@@ -35,7 +35,7 @@ func TestStorageItemCRUD(t *testing.T) {
 		reg:          testReg,
 	}
 
-	newUpdater(mu, store, defaultIOpts)
+	newUpdater(mu, "", store, defaultIOpts)
 	v := &Vault{
 		reader: reader,
 		creator: creator{
@@ -43,7 +43,7 @@ func TestStorageItemCRUD(t *testing.T) {
 			client: store,
 			reader: reader,
 		},
-		updater: newUpdater(mu, store, defaultIOpts),
+		updater: newUpdater(mu, "", store, defaultIOpts),
 		deleter: deleter{
 			mu:     mu,
 			client: store,
@@ -109,7 +109,7 @@ func TestStorageItemCRUD(t *testing.T) {
 		t.Fatalf("expected 3 result, got %d", resultCount)
 	}
 
-	// The fake pager only implements querying by ID. It's a pain to fake too much.
+	// The fake pager filters by swarm, IDs, group IDs and status, the way the search query does.
 	filters := storage.Filters{
 		ByIDs: []uuid.UUID{
 			plan0.ID,

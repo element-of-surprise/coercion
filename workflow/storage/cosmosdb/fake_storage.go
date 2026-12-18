@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -48,6 +49,9 @@ type fakeStorage struct {
 	replaceItemErr bool
 	// batchPatchErr makes a transactional batch that patches items fail without changing anything.
 	batchPatchErr bool
+
+	// searchWrites counts the search entries written.
+	searchWrites atomic.Int64
 }
 
 func newFakeStorage(reg *registry.Register) *fakeStorage {
@@ -149,6 +153,7 @@ func (f *fakeStorage) writeSearchData(ctx context.Context, data []byte) (err err
 	if err := json.Unmarshal(data, &se); err != nil {
 		panic(err)
 	}
+	f.searchWrites.Add(1)
 
 	conn, err := f.pool.Take(ctx)
 	if err != nil {
@@ -301,10 +306,19 @@ func (f *fakeStorage) ExecuteTransactionalBatch(ctx context.Context, b azcosmos.
 			}
 		case "Replace":
 			if f.replaceItemErr {
-				return azcosmos.TransactionalBatchResponse{}, errors.New("error")
+				// Cosmos can return a response without a transport error even when the operation failed.
+				return azcosmos.TransactionalBatchResponse{OperationResults: []azcosmos.TransactionalBatchResult{
+					{StatusCode: http.StatusBadRequest},
+				}}, nil
 			}
 
 			if key == searchKeyStr {
+				// As in Cosmos, Replace does not create a missing entry.
+				if _, err := f.readSearchItem(ctx, op.itemID); isNotFound(err) {
+					return azcosmos.TransactionalBatchResponse{OperationResults: []azcosmos.TransactionalBatchResult{
+						{StatusCode: http.StatusNotFound},
+					}}, nil
+				}
 				if err := f.writeSearchData(ctx, op.resourceBody); err != nil {
 					panic(err)
 				}
@@ -350,7 +364,16 @@ func (f *fakeStorage) WritePlan(ctx context.Context, plan *workflow.Plan) error 
 			panic(err)
 		}
 	}
-	return nil
+	// Create writes a search entry for every Plan, and Replace of a missing one fails.
+	se, err := planToSearchEntry(swarm, plan)
+	if err != nil {
+		panic(err)
+	}
+	b, err := json.Marshal(se)
+	if err != nil {
+		panic(err)
+	}
+	return f.writeSearchData(ctx, b)
 }
 
 func (f *fakeStorage) ReadItem(ctx context.Context, pk azcosmos.PartitionKey, itemID string, o *azcosmos.ItemOptions) (azcosmos.ItemResponse, error) {
@@ -358,11 +381,51 @@ func (f *fakeStorage) ReadItem(ctx context.Context, pk azcosmos.PartitionKey, it
 		return azcosmos.ItemResponse{}, f.readItemErr
 	}
 
+	if k, _ := partitionKeyToStr(&pk); k == searchKeyStr {
+		d, err := f.readSearchItem(ctx, itemID)
+		if err != nil {
+			return azcosmos.ItemResponse{}, err
+		}
+		return azcosmos.ItemResponse{Value: d}, nil
+	}
 	d, _, err := f.readItem(ctx, itemID)
 	if err != nil {
 		return azcosmos.ItemResponse{}, err
 	}
 	return azcosmos.ItemResponse{Value: d}, nil
+}
+
+// readSearchItem reads the search entry for plan itemID.
+func (f *fakeStorage) readSearchItem(ctx context.Context, itemID string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	conn, err := f.pool.Take(ctx)
+	if err != nil {
+		panic(err)
+	}
+	defer f.pool.Put(conn)
+
+	var item []byte
+	err = sqlitex.Execute(
+		conn,
+		`SELECT data FROM search WHERE id = $id`,
+		&sqlitex.ExecOptions{
+			Named: map[string]any{"$id": strings.TrimSpace(itemID)},
+			ResultFunc: func(stmt *sqlite.Stmt) error {
+				item = make([]byte, stmt.GetLen("data"))
+				stmt.GetBytes("data", item)
+				return nil
+			},
+		},
+	)
+	if err != nil {
+		return nil, fmt.Errorf("couldn't fetch search entry: %w", err)
+	}
+	if len(item) == 0 {
+		return nil, &azcore.ResponseError{StatusCode: http.StatusNotFound}
+	}
+	return item, nil
 }
 
 func (f *fakeStorage) readItem(ctx context.Context, itemID string) (data []byte, planID string, err error) {
@@ -539,10 +602,7 @@ func (f *fakeStorage) searchItemPager(query string, pk azcosmos.PartitionKey, o 
 			return f.limitItemPager(query, pk, o)
 		}
 	}
-	ids := map[uuid.UUID]struct{}{}
-	if o != nil && len(o.QueryParameters) > 0 {
-		ids = getIDsFromQueryParameters(o.QueryParameters)
-	}
+	match := searchMatcher(o.QueryParameters)
 
 	conn, err := f.pool.Take(context.Background())
 	if err != nil {
@@ -558,7 +618,7 @@ func (f *fakeStorage) searchItemPager(query string, pk azcosmos.PartitionKey, o 
 			ResultFunc: func(stmt *sqlite.Stmt) error {
 				b := make([]byte, stmt.GetLen("data"))
 				stmt.GetBytes("data", b)
-				if _, ok := ids[uuid.MustParse(stmt.GetText("id"))]; ok {
+				if match(b) {
 					items = append(items, b)
 				}
 				return nil
@@ -577,6 +637,55 @@ func (f *fakeStorage) searchItemPager(query string, pk azcosmos.PartitionKey, o 
 			return azcosmos.QueryItemsResponse{Items: items}, nil
 		},
 	})
+}
+
+// searchMatcher returns a func that reports whether a stored search entry matches the filters in params, the same
+// way the query built by reader.buildSearchQuery does: the swarm must equal @swarm, and the entry must be in @ids and
+// @group_ids and have one of the @statusN statuses when those are given.
+func searchMatcher(params []azcosmos.QueryParameter) func(data []byte) bool {
+	var (
+		swarm    string
+		ids      map[uuid.UUID]struct{}
+		groupIDs map[uuid.UUID]struct{}
+		statuses map[workflow.Status]struct{}
+	)
+	for _, p := range params {
+		switch {
+		case p.Name == "@swarm":
+			swarm = p.Value.(string)
+		case p.Name == "@ids":
+			ids = getIDsFromQueryParameters([]azcosmos.QueryParameter{p})
+		case p.Name == "@group_ids":
+			groupIDs = getIDsFromQueryParameters([]azcosmos.QueryParameter{{Name: "@ids", Value: p.Value}})
+		case strings.HasPrefix(p.Name, "@status"):
+			if statuses == nil {
+				statuses = map[workflow.Status]struct{}{}
+			}
+			statuses[workflow.Status(p.Value.(int64))] = struct{}{}
+		}
+	}
+
+	in := func(set map[uuid.UUID]struct{}, id uuid.UUID) bool {
+		if set == nil {
+			return true
+		}
+		_, ok := set[id]
+		return ok
+	}
+	return func(data []byte) bool {
+		se := searchEntry{}
+		if err := json.Unmarshal(data, &se); err != nil {
+			panic(err)
+		}
+		if se.Swarm != swarm || !in(ids, se.ID) || !in(groupIDs, se.GroupID) {
+			return false
+		}
+		if statuses == nil {
+			return true
+		}
+		_, ok := statuses[se.StateStatus]
+		return ok
+	}
 }
 
 func (f *fakeStorage) limitItemPager(query string, pk azcosmos.PartitionKey, o *azcosmos.QueryOptions) *runtime.Pager[azcosmos.QueryItemsResponse] {
@@ -696,7 +805,7 @@ func (f *fakeStorage) patchSearchEntry(ctx context.Context, b []byte) (azcosmos.
 
 func (f *fakeStorage) patchPlan(ctx context.Context, itemID string, op pathOps, po azcosmos.PatchOperations, b []byte) (azcosmos.ItemResponse, error) {
 	reader := reader{client: f, reg: f.reg}
-	plan, err := reader.docToPlan(ctx, &azcosmos.ItemResponse{Value: b})
+	plan, err := reader.docToPlan(ctx, &azcosmos.ItemResponse{Value: b}, false)
 	if err != nil {
 		panic("could not convert document to plan object: " + err.Error())
 	}

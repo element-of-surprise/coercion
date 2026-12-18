@@ -175,3 +175,11 @@ type searchEntry struct {
 	StateStart   time.Time       `json:"stateStart,omitempty"`
 	StateEnd     time.Time       `json:"stateEnd,omitempty"`
 }
+
+// equal reports whether s and o hold the same values. Times are compared with Equal, as a time read back from a
+// document can have a different location than the one written.
+func (s searchEntry) equal(o searchEntry) bool {
+	return s.PartitionKey == o.PartitionKey && s.Swarm == o.Swarm && s.Name == o.Name && s.Descr == o.Descr &&
+		s.ID == o.ID && s.GroupID == o.GroupID && s.SubmitTime.Equal(o.SubmitTime) && s.StateStatus == o.StateStatus &&
+		s.StateStart.Equal(o.StateStart) && s.StateEnd.Equal(o.StateEnd)
+}

@@ -12,9 +12,10 @@ import (
 
 // finalStates is used to set the finalStates states on the Plan by examining the Plan's object states.
 type finalStates struct {
-	// unrun is the failure reason for the first Plan checks that never ran (still NotStarted). That is expected when
-	// a block failed, which sends the Plan past PlanPostChecks, so blocks only reports it as a bug when no block
-	// failed. FRUnknown when every check ran.
+	// unrun is the failure reason for the first Plan checks that never ran (still NotStarted) or that a cancellation
+	// request cut short (Cancelled). That is expected when a block failed, which sends the Plan past PlanPostChecks, or
+	// when a request kept a block from running, so blocks only reports it as a bug when every block completed.
+	// FRUnknown when every check ran.
 	unrun workflow.FailureReason
 }
 
@@ -90,19 +91,26 @@ func (f finalStates) examineDeferredActions(ctx context.Context, da *workflow.De
 }
 
 // blocks checks the state of the block and fails the Plan if any of the blocks failed. If a block is not in a
-// state we should be in, or every block completed but some Plan checks never ran, it generates a TypeBug error.
+// state we should be in, or every block completed but some Plan checks never ran, it generates a TypeBug error. A
+// block that a cancellation request kept from being entered (see Data.cancelled) is left NotStarted on purpose, and
+// one it left partial is Cancelled: if nothing failed, the Plan is Cancelled, and the Plan checks that cancellation
+// skipped or cut short are not a bug. A failed block wins over both.
 func (f finalStates) blocks(req statemachine.Request[Data]) statemachine.Request[Data] {
 	plan := req.Data.Plan
+	cancelled := false
 	for _, block := range req.Data.Plan.Blocks {
-		switch block.State.Get().Status {
-		case workflow.Completed:
-		case workflow.Failed:
+		status := block.State.Get().Status
+		switch {
+		case status == workflow.Completed:
+		case status == workflow.Failed:
 			state := plan.State.Get()
 			state.Status = workflow.Failed
 			plan.State.Set(state)
 			plan.Reason = workflow.FRBlock
 			req.Err = errors.ErrPlugin(req.Ctx, fmt.Errorf("block(%s) failure", block.Name))
 			return req
+		case (status == workflow.NotStarted || status == workflow.Cancelled) && req.Data.cancelled:
+			cancelled = true
 		default:
 			state := plan.State.Get()
 			state.Status = workflow.Failed
@@ -111,6 +119,10 @@ func (f finalStates) blocks(req statemachine.Request[Data]) statemachine.Request
 			req.Err = errors.E(req.Ctx, errors.CatInternal, errors.TypeBug, fmt.Errorf("block(%s) End state reached in %s state, which is invalid", block.Name, block.State.Get().Status))
 			return req
 		}
+	}
+	if cancelled {
+		req.Next = f.cancelled
+		return req
 	}
 	if f.unrun != workflow.FRUnknown {
 		state := plan.State.Get()
@@ -121,6 +133,16 @@ func (f finalStates) blocks(req statemachine.Request[Data]) statemachine.Request
 		return req
 	}
 	req.Next = f.end
+	return req
+}
+
+// cancelled records a Plan as Cancelled. Cancellation is not a failure, so the Plan's Reason stays FRUnknown.
+func (f finalStates) cancelled(req statemachine.Request[Data]) statemachine.Request[Data] {
+	plan := req.Data.Plan
+	state := plan.State.Get()
+	state.Status = workflow.Cancelled
+	plan.State.Set(state)
+	plan.Reason = workflow.FRUnknown
 	return req
 }
 
@@ -148,7 +170,8 @@ func (f finalStates) examineBypasses(gates *workflow.Checks) bool {
 }
 
 // examineChecks Pre/Cont/Post/Deferred checks passed and returns a failure reason and an error if one of them failed.
-// Checks still NotStarted are not a failure here: a failed block or earlier phase skips the Plan's PostChecks, so
+// Checks still NotStarted, or Cancelled because a cancellation request cut them short, are not a failure here: a
+// failed block or earlier phase skips the Plan's PostChecks, and a request skips or interrupts the Plan's checks, so
 // whether they are a bug depends on the blocks. The reason for the first of them is returned as unrun for blocks to
 // decide. If nothing failed (or checks are nil) this returns workflow.FRUnknown as reason and a nil error.
 func (f finalStates) examineChecks(ctx context.Context, checks [4]*workflow.Checks) (reason, unrun workflow.FailureReason, err error) {
@@ -177,7 +200,7 @@ func (f finalStates) examineChecks(ctx context.Context, checks [4]*workflow.Chec
 		switch check.State.Get().Status {
 		case workflow.Completed:
 			continue
-		case workflow.NotStarted:
+		case workflow.NotStarted, workflow.Cancelled:
 			if unrun == workflow.FRUnknown {
 				unrun = r
 			}

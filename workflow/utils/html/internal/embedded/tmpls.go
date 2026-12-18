@@ -73,14 +73,18 @@ type completed struct {
 	Completed int
 	// Failed is the number of items that are in a failed state.
 	Failed int
+	// Cancelled is the number of items that are in a cancelled state.
+	Cancelled int
 	// Running is the number of items that are in a running state.
 	Running int
-	// Percent is the percentage of items that are in a completed state.
+	// Percent is the percentage of items that are done (see Done). It sets the progress bar's width, which must agree
+	// with its Done/Total label.
 	Percent int
 }
 
+// Done is the number of items that have a final state: Completed, Failed or Cancelled.
 func (c completed) Done() int {
-	return c.Completed + c.Failed
+	return c.Completed + c.Failed + c.Cancelled
 }
 
 func (c completed) Color() template.HTMLAttr {
@@ -89,6 +93,9 @@ func (c completed) Color() template.HTMLAttr {
 	}
 	if c.Running > 0 {
 		return template.HTMLAttr("yellow")
+	}
+	if c.Cancelled > 0 {
+		return template.HTMLAttr("orange")
 	}
 	return template.HTMLAttr("green")
 }
@@ -109,6 +116,8 @@ func calcCompleted[T supportedCalcs](v T) completed {
 				c.Running++
 			case workflow.Failed:
 				c.Failed++
+			case workflow.Cancelled:
+				c.Cancelled++
 			}
 		}
 		c.Total = len(x.Blocks)
@@ -119,6 +128,8 @@ func calcCompleted[T supportedCalcs](v T) completed {
 				c.Running++
 			case workflow.Failed:
 				c.Failed++
+			case workflow.Cancelled:
+				c.Cancelled++
 			case workflow.Completed:
 				c.Completed++
 			}
@@ -131,6 +142,8 @@ func calcCompleted[T supportedCalcs](v T) completed {
 				c.Running++
 			case workflow.Failed:
 				c.Failed++
+			case workflow.Cancelled:
+				c.Cancelled++
 			case workflow.Completed:
 				c.Completed++
 			}
@@ -143,6 +156,8 @@ func calcCompleted[T supportedCalcs](v T) completed {
 				c.Running++
 			case workflow.Failed:
 				c.Failed++
+			case workflow.Cancelled:
+				c.Cancelled++
 			case workflow.Completed:
 				c.Completed++
 			}
@@ -155,6 +170,8 @@ func calcCompleted[T supportedCalcs](v T) completed {
 				c.Running++
 			case workflow.Failed:
 				c.Failed++
+			case workflow.Cancelled:
+				c.Cancelled++
 			case workflow.Completed:
 				c.Completed++
 			}
@@ -164,7 +181,7 @@ func calcCompleted[T supportedCalcs](v T) completed {
 		panic("unsupported type")
 	}
 	if c.Total > 0 {
-		c.Percent = (c.Completed * 100) / c.Total
+		c.Percent = (c.Done() * 100) / c.Total
 	}
 	return c
 }
@@ -201,6 +218,8 @@ func statusColor(s workflow.Status) template.HTMLAttr {
 		return template.HTMLAttr("red")
 	case workflow.Completed:
 		return template.HTMLAttr("green")
+	case workflow.Cancelled:
+		return template.HTMLAttr("orange")
 	default:
 		return template.HTMLAttr("blue")
 	}

@@ -48,7 +48,7 @@ func TestDeferredActionsRoundTrip(t *testing.T) {
 			client: store,
 			reader: r,
 		},
-		updater: newUpdater(mu, store, defaultIOpts),
+		updater: newUpdater(mu, "", store, defaultIOpts),
 		deleter: deleter{
 			mu:     mu,
 			client: store,
