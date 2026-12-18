@@ -2,10 +2,7 @@ package sqlite
 
 import (
 	"fmt"
-	"maps"
-	"strings"
 	"time"
-	"unsafe"
 
 	"github.com/gostdlib/base/concurrency/sync"
 
@@ -19,8 +16,9 @@ import (
 
 	"github.com/go-json-experiment/json"
 	"github.com/google/uuid"
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
+	"github.com/gostdlib/db/safe"
+	"github.com/gostdlib/db/sqlite"
+	"github.com/gostdlib/db/sqlite/sqlitex"
 )
 
 // reader implements the storage.PlanReader interface.
@@ -56,18 +54,14 @@ type (
 // pageQuery is a List or Search query, built once per stream. Only its cursor and limit change between pages.
 type pageQuery struct {
 	// first reads the first page, and next reads each later page, after the cursor.
-	first, next string
+	first, next safe.Query
 	args        []any
-	// named holds the filters' named arguments. page copies it, so it never holds a page's limit or cursor.
-	named map[string]any
 }
 
 // page returns the query and arguments that read at most limit rows after cursor, or the first page if cursor is nil.
 // Each call returns its own named arguments, holding only the ones its query uses.
-func (q pageQuery) page(cursor *listCursor, limit int) (string, []any, map[string]any) {
-	named := make(map[string]any, len(q.named)+3)
-	maps.Copy(named, q.named)
-	named["$page_limit"] = limit
+func (q pageQuery) page(cursor *listCursor, limit int) (safe.Query, []any, map[string]any) {
+	named := map[string]any{"$page_limit": limit}
 	if cursor == nil {
 		return q.first, q.args, named
 	}
@@ -97,7 +91,7 @@ func planStored(ctx context.Context, conn *sqlite.Conn, id uuid.UUID) (bool, err
 	count := -1
 	err := sqlitex.Execute(
 		conn,
-		q,
+		safe.NewSafe(q),
 		&sqlitex.ExecOptions{
 			Named: map[string]any{
 				"$id": id.String(),
@@ -136,69 +130,63 @@ func (r reader) Search(ctx context.Context, filters storage.Filters) (chan stora
 		return nil, errors.E(ctx, errors.CatUser, errors.TypeParameter, fmt.Errorf("invalid filter: %w", err))
 	}
 
-	return r.streamList(ctx, r.buildSearchQuery(filters), 0, "search")
+	return r.streamList(ctx, filters, 0, "search")
 }
 
 // buildSearchQuery returns the paged query for the plans that match filters, newest first.
-func (r reader) buildSearchQuery(filters storage.Filters) pageQuery {
-	const (
-		sel    = `SELECT id, group_id, name, descr, submit_time, state_status, state_start, state_end FROM plans`
-		after  = `(submit_time < $cursor_submit_time OR (submit_time = $cursor_submit_time AND id < $cursor_id))`
-		order  = ` ORDER BY submit_time DESC, id DESC LIMIT $page_limit;`
-		andStr = " AND "
-	)
+func buildSearchQuery(filters storage.Filters) (pageQuery, error) {
+	first, args, err := planPage(sqlitex.NewBuilder(), filters, false).Build()
+	if err != nil {
+		return pageQuery{}, err
+	}
+	next, _, err := planPage(sqlitex.NewBuilder(), filters, true).Build()
+	if err != nil {
+		return pageQuery{}, err
+	}
+	return pageQuery{first: first, next: next, args: args}, nil
+}
 
-	named := map[string]any{}
-	var args []any
-	var filtersSQL []string
-
+func planPage(b *sqlitex.Builder, filters storage.Filters, afterCursor bool) *sqlitex.Builder {
+	b.Add(`SELECT id, group_id, name, descr, submit_time, state_status, state_start, state_end FROM plans`)
+	hasPredicate := false
+	predicate := func() *sqlitex.Builder {
+		if hasPredicate {
+			return b.Add(" AND ")
+		}
+		hasPredicate = true
+		return b.Add(" WHERE ")
+	}
 	if len(filters.ByIDs) > 0 {
-		filtersSQL = append(filtersSQL, "id IN $ids")
+		bindIDs(predicate().Add("id"), filters.ByIDs)
 	}
 	if len(filters.ByGroupIDs) > 0 {
-		filtersSQL = append(filtersSQL, "group_id IN $group_ids")
+		bindIDs(predicate().Add("group_id"), filters.ByGroupIDs)
 	}
 	if len(filters.ByStatus) > 0 {
-		var statuses []string
-		for i, s := range filters.ByStatus {
-			name := fmt.Sprintf("$status%d", i)
-			named[name] = int64(s)
-			statuses = append(statuses, fmt.Sprintf("state_status = %s", name))
+		statuses := make([]any, len(filters.ByStatus))
+		for i, status := range filters.ByStatus {
+			statuses[i] = int64(status)
 		}
-		filtersSQL = append(filtersSQL, "("+strings.Join(statuses, " OR ")+")")
+		predicate().Add("state_status").In(statuses...)
 	}
-
-	filter := strings.Join(filtersSQL, andStr)
-	if len(filters.ByIDs) > 0 {
-		var idArgs []any
-		filter, idArgs = replaceWithIDs(filter, "$ids", filters.ByIDs)
-		args = append(args, idArgs...)
+	if afterCursor {
+		predicate().Add(`(submit_time < $cursor_submit_time OR (submit_time = $cursor_submit_time AND id < $cursor_id))`)
 	}
-	if len(filters.ByGroupIDs) > 0 {
-		var groupArgs []any
-		filter, groupArgs = replaceWithIDs(filter, "$group_ids", filters.ByGroupIDs)
-		args = append(args, groupArgs...)
-	}
-
-	q := pageQuery{args: args, named: named}
-	if filter == "" {
-		q.first = sel + order
-		q.next = sel + " WHERE " + after + order
-		return q
-	}
-	q.first = sel + " WHERE " + filter + order
-	q.next = sel + " WHERE " + filter + andStr + after + order
-	return q
+	return b.Add(` ORDER BY submit_time DESC, id DESC LIMIT $page_limit;`)
 }
 
 // List returns a list of Plan IDs in the storage in order from newest to oldest. This should
 // return with most recent submiited first. Limit sets the maximum number of
 // entrie to return
 func (r reader) List(ctx context.Context, limit int) (chan storage.Stream[storage.ListResult], error) {
-	return r.streamList(ctx, r.buildSearchQuery(storage.Filters{}), limit, "list")
+	return r.streamList(ctx, storage.Filters{}, limit, "list")
 }
 
-func (r reader) streamList(ctx context.Context, q pageQuery, limit int, operation string) (listStream, error) {
+func (r reader) streamList(ctx context.Context, filters storage.Filters, limit int, operation string) (listStream, error) {
+	q, err := buildSearchQuery(filters)
+	if err != nil {
+		return nil, errors.E(ctx, errors.CatInternal, errors.TypeStorageList, fmt.Errorf("couldn't build %s query: %w", operation, err))
+	}
 	results := make(listStream, 1)
 	// The producer parks until the caller reads or cancels, so it runs on the default pool rather than taking a slot
 	// from a Limited pool the caller's ctx may carry.
@@ -250,7 +238,7 @@ func (r reader) streamList(ctx context.Context, q pageQuery, limit int, operatio
 
 // readListPage materializes one bounded page while holding the Vault's read lock. The lock and connection are released
 // before the page is sent to the caller.
-func (r reader) readListPage(ctx context.Context, query string, args []any, named map[string]any) ([]storage.ListResult, error) {
+func (r reader) readListPage(ctx context.Context, query safe.Query, args []any, named map[string]any) ([]storage.ListResult, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
@@ -396,10 +384,6 @@ func fieldToIDs(ctx context.Context, field string, stmt *sqlite.Stmt) ([]uuid.UU
 	}
 
 	return ids, nil
-}
-
-func strToBytes(s string) []byte {
-	return unsafe.Slice(unsafe.StringData(s), len(s))
 }
 
 // fieldToBytes returns the bytes of the field from the statement.

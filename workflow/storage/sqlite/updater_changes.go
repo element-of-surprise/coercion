@@ -6,8 +6,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/gostdlib/base/concurrency/sync"
 	"github.com/gostdlib/base/context"
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
+	"github.com/gostdlib/db/safe"
+	"github.com/gostdlib/db/sqlite"
+	"github.com/gostdlib/db/sqlite/sqlitex"
 
 	"github.com/element-of-surprise/coercion/internal/private"
 	"github.com/element-of-surprise/coercion/workflow"
@@ -195,7 +196,7 @@ func objectStateStmt[T interface {
 	*E
 	GetID() uuid.UUID
 	GetState() workflow.State
-}, E any](query string, obj T) (Stmt, error) {
+}, E any](query safe.Query, obj T) (Stmt, error) {
 	if obj == nil {
 		return Stmt{}, fmt.Errorf("cannot write a nil %T", obj)
 	}
@@ -203,7 +204,7 @@ func objectStateStmt[T interface {
 }
 
 // stateStmt returns the statement query that updates the state of the object with id.
-func stateStmt(query string, id uuid.UUID, state workflow.State) Stmt {
+func stateStmt(query safe.Query, id uuid.UUID, state workflow.State) Stmt {
 	stmt := Stmt{}
 	stmt.Query(query)
 	stmt.SetText("$id", id.String())

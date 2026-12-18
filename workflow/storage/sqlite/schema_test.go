@@ -5,8 +5,9 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
+	"github.com/gostdlib/db/safe"
+	"github.com/gostdlib/db/sqlite"
+	"github.com/gostdlib/db/sqlite/sqlitex"
 )
 
 // plansBeforeRuntimeUpdate is the plans table as databases created before the runtime_update column have it.
@@ -77,12 +78,12 @@ func TestCreateTables(t *testing.T) {
 			// Plan heartbeat was never stored and startup recovery aged out Plans that were still running.
 			name: "Success: a database created before runtime_update gets the column and keeps its Plans.",
 			setup: func(t *testing.T, conn *sqlite.Conn) error {
-				execSQL(t, conn, plansBeforeRuntimeUpdate)
+				execSQL(t, conn, safe.NewSafe(plansBeforeRuntimeUpdate))
 				execSQL(
 					t,
 					conn,
-					`INSERT INTO plans (id, group_id, name, descr, blocks, state_status, state_start, state_end, submit_time, reason)
-					VALUES ('`+oldPlanID+`', '', 'old', 'old', '[]', 2, 1, 0, 1, 0);`,
+					safe.NewSafe(`INSERT INTO plans (id, group_id, name, descr, blocks, state_status, state_start, state_end, submit_time, reason)
+					VALUES ('`+oldPlanID+`', '', 'old', 'old', '[]', 2, 1, 0, 1, 0);`),
 				)
 				return nil
 			},
@@ -91,7 +92,7 @@ func TestCreateTables(t *testing.T) {
 		{
 			name: "Success: a database created before bypassifbypassed gets the column.",
 			setup: func(t *testing.T, conn *sqlite.Conn) error {
-				execSQL(t, conn, blocksBeforeBypassIfBypassed)
+				execSQL(t, conn, safe.NewSafe(blocksBeforeBypassIfBypassed))
 				return nil
 			},
 		},
@@ -142,7 +143,7 @@ func TestCreateTables(t *testing.T) {
 		var runtimeUpdate int64
 		err = sqlitex.Execute(
 			conn,
-			`SELECT runtime_update FROM plans WHERE id = $id;`,
+			safe.NewSafe(`SELECT runtime_update FROM plans WHERE id = $id;`),
 			&sqlitex.ExecOptions{
 				Named: map[string]any{"$id": oldPlanID},
 				ResultFunc: func(stmt *sqlite.Stmt) error {
@@ -166,7 +167,7 @@ func TestCreateTables(t *testing.T) {
 }
 
 // execSQL runs a statement that returns no rows.
-func execSQL(t *testing.T, conn *sqlite.Conn, query string) {
+func execSQL(t *testing.T, conn *sqlite.Conn, query safe.Query) {
 	t.Helper()
 	if err := sqlitex.ExecuteTransient(conn, query, nil); err != nil {
 		t.Fatalf("execSQL(%s): %s", query, err)

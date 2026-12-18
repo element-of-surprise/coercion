@@ -6,9 +6,9 @@ import (
 	"time"
 
 	"github.com/gostdlib/base/concurrency/sync"
+	"github.com/gostdlib/db/sqlite"
+	"github.com/gostdlib/db/sqlite/sqlitex"
 	"github.com/kylelemons/godebug/pretty"
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
 
 	"github.com/element-of-surprise/coercion/plugins/registry"
 	"github.com/element-of-surprise/coercion/workflow"
@@ -184,7 +184,10 @@ func deleteRow(t *testing.T, pool *sqlitex.Pool, obj workflow.Object) {
 	}
 	defer pool.Put(conn)
 
-	q := fmt.Sprintf("DELETE FROM %s WHERE id = $id;", objectTables[obj.Type()])
+	q, _, err := sqlitex.NewBuilder().Add("DELETE FROM ").Ident(objectTables[obj.Type()]).Add(" WHERE id = $id;").Build()
+	if err != nil {
+		t.Fatalf("deleteRow: Build: %s", err)
+	}
 	if err := sqlitex.Execute(conn, q, &sqlitex.ExecOptions{Named: map[string]any{"$id": obj.(ider).GetID().String()}}); err != nil {
 		t.Fatalf("deleteRow: %s", err)
 	}
@@ -205,8 +208,12 @@ func rowStates(t *testing.T, pool *sqlitex.Pool, p *workflow.Plan) map[string]st
 	i := 0
 	for item := range walk.Plan(p, walk.WithSkipPlan()) {
 		v := "missing"
-		q := fmt.Sprintf("SELECT state_status FROM %s WHERE id = $id;", objectTables[item.Value.Type()])
-		err := sqlitex.Execute(conn, q, &sqlitex.ExecOptions{
+		table := objectTables[item.Value.Type()]
+		q, _, err := sqlitex.NewBuilder().Add("SELECT state_status FROM ").Ident(table).Add(" WHERE id = $id;").Build()
+		if err != nil {
+			t.Fatalf("rowStates(%s): Build: %s", table, err)
+		}
+		err = sqlitex.Execute(conn, q, &sqlitex.ExecOptions{
 			Named: map[string]any{"$id": item.Value.(ider).GetID().String()},
 			ResultFunc: func(stmt *sqlite.Stmt) error {
 				v = workflow.Status(stmt.ColumnInt64(0)).String()

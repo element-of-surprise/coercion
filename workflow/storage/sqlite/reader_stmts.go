@@ -1,14 +1,14 @@
 package sqlite
 
 import (
-	"strings"
-
 	"github.com/google/uuid"
+	"github.com/gostdlib/db/safe"
+	"github.com/gostdlib/db/sqlite/sqlitex"
 )
 
 // This file holds various SQL statements used by the sqlite package.
 
-const fetchPlanByID = `
+var fetchPlanByID = safe.NewSafe(`
 SELECT
 	id,
 	group_id,
@@ -29,9 +29,9 @@ SELECT
 	reason,
 	runtime_update
 FROM plans
-WHERE id = $id`
+WHERE id = $id`)
 
-const fetchBlocksByID = `
+var fetchBlocksByID = safe.NewSafe(`
 SELECT
 	id,
 	key,
@@ -54,9 +54,9 @@ SELECT
 	state_start,
 	state_end
 FROM blocks
-WHERE id = $id`
+WHERE id = $id`)
 
-const fetchChecksByID = `
+var fetchChecksByID = safe.NewSafe(`
 SELECT
 	id,
 	key,
@@ -67,9 +67,9 @@ SELECT
 	state_start,
 	state_end
 FROM checks
-where id = $id`
+where id = $id`)
 
-const fetchSequencesByID = `
+var fetchSequencesByID = safe.NewSafe(`
 SELECT
 	id,
 	key,
@@ -81,9 +81,9 @@ SELECT
 	state_start,
 	state_end
 FROM sequences
-where id = $id`
+where id = $id`)
 
-const fetchDeferredActionsByID = `
+var fetchDeferredActionsByID = safe.NewSafe(`
 SELECT
 	id,
 	plan_id,
@@ -92,7 +92,7 @@ SELECT
 	state_start,
 	state_end
 FROM deferredactions
-WHERE id = $id`
+WHERE id = $id`)
 
 const fetchDeferBatchesByID = `
 SELECT
@@ -109,8 +109,7 @@ SELECT
 	state_start,
 	state_end
 FROM deferbatches
-WHERE id IN $ids
-ORDER BY pos ASC`
+WHERE id`
 
 const fetchActionsByID = `
 SELECT
@@ -128,21 +127,12 @@ SELECT
 	state_start,
 	state_end
 FROM actions
-where id IN $ids
-ORDER BY pos ASC`
+WHERE id`
 
-func replaceWithIDs(query, replace string, ids []uuid.UUID) (string, []any) {
-	args := make([]any, 0, len(ids))
-	b := strings.Builder{}
-	b.WriteString("(")
-	for i := range ids {
-		args = append(args, ids[i])
-		if i < len(ids)-1 {
-			b.WriteString("?,")
-		} else {
-			b.WriteString("?")
-		}
+func bindIDs(b *sqlitex.Builder, ids []uuid.UUID) *sqlitex.Builder {
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id.String()
 	}
-	b.WriteString(")")
-	return strings.Replace(query, replace, b.String(), 1), args
+	return b.In(args...)
 }

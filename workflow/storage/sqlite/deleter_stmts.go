@@ -1,13 +1,21 @@
 package sqlite
 
-const deletePlanByID = `DELETE FROM plans WHERE id = $id`
+import (
+	"github.com/gostdlib/db/safe"
+	"github.com/gostdlib/db/sqlite/sqlitex"
+)
 
-// deleteByPlanID deletes every row a plan has below it, one table each.
-var deleteByPlanID = []string{
-	`DELETE FROM blocks WHERE plan_id = $plan_id`,
-	`DELETE FROM checks WHERE plan_id = $plan_id`,
-	`DELETE FROM sequences WHERE plan_id = $plan_id`,
-	`DELETE FROM actions WHERE plan_id = $plan_id`,
-	`DELETE FROM deferredactions WHERE plan_id = $plan_id`,
-	`DELETE FROM deferbatches WHERE plan_id = $plan_id`,
+var deletePlanByID = safe.NewSafe(`DELETE FROM plans WHERE id = $id`)
+
+var planChildTables = [...]string{
+	"blocks",
+	"checks",
+	"sequences",
+	"actions",
+	"deferredactions",
+	"deferbatches",
+}
+
+func deleteByPlanID(b *sqlitex.Builder, table string) *sqlitex.Builder {
+	return b.Add("DELETE FROM ").Ident(table).Add(" WHERE plan_id = $plan_id")
 }

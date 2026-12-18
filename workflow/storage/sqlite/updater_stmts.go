@@ -1,6 +1,8 @@
 package sqlite
 
-const updatePlan = `
+import "github.com/gostdlib/db/safe"
+
+var updatePlan = safe.NewSafe(`
 UPDATE plans
 SET
 	reason = $reason,
@@ -8,53 +10,53 @@ SET
 	state_start = $state_start,
 	state_end = $state_end,
 	runtime_update = $runtime_update
-WHERE id = $id`
+WHERE id = $id`)
 
-const updateChecks = `
+var updateChecks = safe.NewSafe(`
 UPDATE checks
 SET
 	state_status = $state_status,
 	state_start = $state_start,
 	state_end = $state_end
-WHERE id = $id`
+WHERE id = $id`)
 
-const updateBlock = `
+var updateBlock = safe.NewSafe(`
 UPDATE blocks
 SET
 	state_status = $state_status,
 	state_start = $state_start,
 	state_end = $state_end
-WHERE id = $id`
+WHERE id = $id`)
 
-const updateSequence = `
+var updateSequence = safe.NewSafe(`
 UPDATE sequences
 SET
 	state_status = $state_status,
 	state_start = $state_start,
 	state_end = $state_end
-WHERE id = $id`
+WHERE id = $id`)
 
-const updateAction = `
+var updateAction = safe.NewSafe(`
 UPDATE actions
 SET
 	attempts = $attempts,
 	state_status = $state_status,
 	state_start = $state_start,
 	state_end = $state_end
-WHERE id = $id`
+WHERE id = $id`)
 
-const updateDeferredActions = `
+var updateDeferredActions = safe.NewSafe(`
 UPDATE deferredactions
 SET
 	state_status = $state_status,
 	state_start = $state_start,
 	state_end = $state_end
-WHERE id = $id`
+WHERE id = $id`)
 
-const updateDeferBatch = `
+var updateDeferBatch = safe.NewSafe(`
 UPDATE deferbatches
 SET
 	state_status = $state_status,
 	state_start = $state_start,
 	state_end = $state_end
-WHERE id = $id`
+WHERE id = $id`)
