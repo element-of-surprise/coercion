@@ -8,8 +8,8 @@ import (
 	"github.com/element-of-surprise/coercion/workflow"
 
 	"github.com/google/uuid"
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
+	"github.com/gostdlib/db/sqlite"
+	"github.com/gostdlib/db/sqlite/sqlitex"
 )
 
 // fieldToDeferredActions reads the "deferredactions" field from a plan row and
@@ -94,11 +94,12 @@ func (r reader) fetchDeferBatchesByIDs(ctx context.Context, conn *sqlite.Conn, i
 		return nil, nil
 	}
 
-	query, args := replaceWithIDs(fetchDeferBatchesByID, "$ids", ids)
-	// pos-based ordering inside fetchDeferBatchesByID is per-list; since we pass only
-	// one list's worth of ids at a time, the ORDER BY pos ASC yields that list in order.
+	query, args, err := bindIDs(sqlitex.NewBuilder().Add(fetchDeferBatchesByID), ids).Add(" ORDER BY pos ASC").Build()
+	if err != nil {
+		return nil, fmt.Errorf("couldn't build the defer batches query: %w", err)
+	}
 	byID := make(map[uuid.UUID]*workflow.DeferBatch, len(ids))
-	err := sqlitex.Execute(
+	err = sqlitex.Execute(
 		conn,
 		query,
 		&sqlitex.ExecOptions{

@@ -19,11 +19,13 @@ import (
 	"github.com/element-of-surprise/coercion/workflow/utils/walk"
 )
 
-// resumed is what a recovered run did: how many times each action ran by name, what it left stored and its error.
+// resumed is what a recovered run did: how many times each action ran by name, what it left stored, its error and the
+// Cancellation the last run had.
 type resumed struct {
-	ran    map[string]int
-	stored *workflow.Plan
-	err    error
+	ran          map[string]int
+	stored       *workflow.Plan
+	err          error
+	cancellation *Cancellation
 }
 
 // runRecovered stores plan and runs the executor from Recovery on the stored copy, as a restart does. Every action
@@ -36,9 +38,29 @@ func runRecovered(t *testing.T, plan *workflow.Plan, fail ...string) resumed {
 
 // runRecoveredRetried is runRecovered, but the first write of an object of type failType fails. The first Recovery
 // ends on that failure, as a run does, and the executor then runs from Recovery again on what it stored, as a restart
-// does. With workflow.OTUnknown no write fails and Recovery runs once.
+// does. With workflow.OTUnknown no write fails and Recovery runs once. Each run has a new Cancellation, as each claim
+// of a Plan does.
 func runRecoveredRetried(t *testing.T, plan *workflow.Plan, failType workflow.ObjectType, fail ...string) resumed {
 	t.Helper()
+	return runRecoveredOrdered(t, plan, failType, nil, fail...)
+}
+
+// runRecoveredOrdered is runRecoveredRetried, but an action named as a key of after does not run until the action
+// named by its value has run once, so a test can order work that runs concurrently, such as a sequence action and the
+// ContChecks pass that guards it.
+func runRecoveredOrdered(t *testing.T, plan *workflow.Plan, failType workflow.ObjectType, after map[string]string, fail ...string) resumed {
+	t.Helper()
+
+	// done holds, for each action another waits for, a function that records it ran and a channel that closes then.
+	type done struct {
+		mark func()
+		ch   chan struct{}
+	}
+	dones := map[string]done{}
+	for _, first := range after {
+		ch := make(chan struct{})
+		dones[first] = done{mark: sync.OnceFunc(func() { close(ch) }), ch: ch}
+	}
 
 	store := &settlementStore{Store: durable.New(t.Context(), plan, failType), t: t, plan: plan}
 	var mu sync.Mutex
@@ -49,6 +71,14 @@ func runRecoveredRetried(t *testing.T, plan *workflow.Plan, failType workflow.Ob
 			// runAction does not run an action that already completed.
 			if a.State.Get().Status == workflow.Completed {
 				return nil
+			}
+			if first, ok := after[a.Name]; ok {
+				if _, r := getWithin(t, dones[first].ch, 10*time.Second); !r.Closed() {
+					t.Errorf("runRecovered: action %s waited for action %s, which never ran", a.Name, first)
+				}
+			}
+			if d, ok := dones[a.Name]; ok {
+				defer d.mark()
 			}
 			mu.Lock()
 			ran[a.Name]++
@@ -77,7 +107,8 @@ func runRecoveredRetried(t *testing.T, plan *workflow.Plan, failType workflow.Ob
 		if err != nil {
 			t.Fatalf("runRecovered: Read: %s", err)
 		}
-		if req := s.Recovery(statemachine.Request[Data]{Ctx: t.Context(), Data: Data{Plan: stored}}); req.Err == nil {
+		req := s.Recovery(statemachine.Request[Data]{Ctx: t.Context(), Data: Data{Plan: stored, Cancellation: NewCancellation()}})
+		if req.Err == nil {
 			t.Fatalf("runRecovered: first Recovery: got err == nil, want the injected %v write failure", failType)
 		}
 	}
@@ -86,7 +117,8 @@ func runRecoveredRetried(t *testing.T, plan *workflow.Plan, failType workflow.Ob
 	if err != nil {
 		t.Fatalf("runRecovered: Read: %s", err)
 	}
-	_, runErr := statemachine.Run("runRecovered", statemachine.Request[Data]{Ctx: t.Context(), Data: Data{Plan: stored}, Next: s.Recovery})
+	cancellation := NewCancellation()
+	_, runErr := statemachine.Run("runRecovered", statemachine.Request[Data]{Ctx: t.Context(), Data: Data{Plan: stored, Cancellation: cancellation}, Next: s.Recovery})
 	final, err := store.Read(t.Context(), plan.ID)
 	if err != nil {
 		t.Fatalf("runRecovered: Read: %s", err)
@@ -100,7 +132,7 @@ func runRecoveredRetried(t *testing.T, plan *workflow.Plan, failType workflow.Ob
 
 	mu.Lock()
 	defer mu.Unlock()
-	return resumed{ran: ran, stored: final, err: runErr}
+	return resumed{ran: ran, stored: final, err: runErr, cancellation: cancellation}
 }
 
 // retryingAction returns a Running action named name whose last attempt failed with a retryable error and that has

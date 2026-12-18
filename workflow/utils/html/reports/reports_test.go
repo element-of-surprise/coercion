@@ -202,6 +202,35 @@ func TestRender(t *testing.T) {
 			},
 		},
 		{
+			name: "Success: renders plan with cancelled status",
+			plan: func() *workflow.Plan {
+				plan := makePlan(workflow.Cancelled)
+				plan.State.Set(workflow.State{
+					Status: workflow.Cancelled,
+					Start:  time.Now().Add(-1 * time.Hour),
+					End:    time.Now(),
+				})
+				return plan
+			},
+			wantContains: []string{
+				"Test Plan",
+				"Cancelled",
+				"color:orange",
+			},
+		},
+		{
+			// Regression: the bar's width counted only Completed items while its label counted all done items, so a
+			// block whose only sequence was cancelled showed "1/1" over an empty bar.
+			name: "Success: a progress bar's width agrees with its label when an item is cancelled",
+			plan: func() *workflow.Plan {
+				plan := makePlan(workflow.Cancelled)
+				plan.Blocks[0].Sequences[0].State.Set(workflow.State{Status: workflow.Cancelled, Start: time.Now().Add(-1 * time.Hour), End: time.Now()})
+				return plan
+			},
+			wantContains:   []string{`data-label="1/1"`, "width:100%"},
+			wantNotContain: []string{"width:0%"},
+		},
+		{
 			name: "Success: renders plan with multiple blocks",
 			plan: func() *workflow.Plan {
 				plan := makePlan(workflow.Completed)
@@ -391,6 +420,7 @@ func TestRenderAllStatuses(t *testing.T) {
 		workflow.Running,
 		workflow.Completed,
 		workflow.Failed,
+		workflow.Cancelled,
 	}
 
 	for _, status := range statuses {

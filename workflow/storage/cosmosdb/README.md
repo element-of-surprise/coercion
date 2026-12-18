@@ -1,0 +1,3 @@
+This package is considered unsupported. Cosmosdb required much of the things normally done on the server side to be done client side. If I remember correctly, this included most of the distributed advantages.  So for Go, it was nothing more than bad tables.
+
+This might have been fixed now, since AI makes that easier, I don't know. But this is written so it would work with old limitations. None of the project owners use this for anything and while it might get updates, it is considered deprecated, likely to be deleted.  If it comes back, it will be after a proper investigation into the current SDK status.

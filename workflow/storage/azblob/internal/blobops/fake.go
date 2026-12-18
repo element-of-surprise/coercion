@@ -21,6 +21,7 @@ type Fake struct {
 
 	// containers stores container data: containerName -> blobName -> blobData
 	containers map[string]map[string]*blobData
+	version    uint64
 
 	// Error injection functions - if set, these will be called and their error returned
 	CreateContainerErr func(containerName string) error
@@ -37,6 +38,7 @@ type Fake struct {
 type blobData struct {
 	metadata map[string]*string
 	data     []byte
+	etag     azcore.ETag
 }
 
 var _ Ops = (*Fake)(nil)
@@ -103,6 +105,14 @@ func (f *Fake) ContainerExists(ctx context.Context, containerName string) (bool,
 
 // UploadBlob uploads a blob with the given metadata and data.
 func (f *Fake) UploadBlob(ctx context.Context, containerName, blobName string, md map[string]*string, data []byte) error {
+	return f.uploadBlob(containerName, blobName, Blob{Metadata: md, Data: data}, false)
+}
+
+func (f *Fake) UploadBlobIfUnchanged(ctx context.Context, containerName, blobName string, b Blob) error {
+	return f.uploadBlob(containerName, blobName, b, true)
+}
+
+func (f *Fake) uploadBlob(containerName, blobName string, b Blob, conditional bool) error {
 	if f.UploadBlobErr != nil {
 		if err := f.UploadBlobErr(containerName, blobName); err != nil {
 			return err
@@ -111,7 +121,7 @@ func (f *Fake) UploadBlob(ctx context.Context, containerName, blobName string, m
 
 	// Like the service, reject metadata it cannot store as is.
 	size := 0
-	for k, v := range md {
+	for k, v := range b.Metadata {
 		if v == nil {
 			continue
 		}
@@ -131,14 +141,24 @@ func (f *Fake) UploadBlob(ctx context.Context, containerName, blobName string, m
 	if !exists {
 		return &azcore.ResponseError{ErrorCode: string(bloberror.ContainerNotFound)}
 	}
+	if conditional {
+		var current azcore.ETag
+		if stored := container[blobName]; stored != nil {
+			current = stored.etag
+		}
+		if current != b.ETag {
+			if b.ETag == "" {
+				return &azcore.ResponseError{ErrorCode: string(bloberror.BlobAlreadyExists)}
+			}
+			return &azcore.ResponseError{ErrorCode: string(bloberror.ConditionNotMet)}
+		}
+	}
 
-	// Copy data to avoid external modifications
-	dataCopy := make([]byte, len(data))
-	copy(dataCopy, data)
-
+	f.version++
 	container[blobName] = &blobData{
-		metadata: copyMetadata(md),
-		data:     dataCopy,
+		metadata: copyMetadata(b.Metadata),
+		data:     slices.Clone(b.Data),
+		etag:     azcore.ETag(fmt.Sprintf(`"%x"`, f.version)),
 	}
 
 	return nil
@@ -199,14 +219,19 @@ func (f *Fake) GetMetadata(ctx context.Context, containerName, blobName string) 
 
 // GetBlob downloads the blob data.
 func (f *Fake) GetBlob(ctx context.Context, containerName, blobName string) ([]byte, error) {
+	b, err := f.GetBlobVersion(ctx, containerName, blobName)
+	return b.Data, err
+}
+
+func (f *Fake) GetBlobVersion(ctx context.Context, containerName, blobName string) (Blob, error) {
 	if f.GetBlobErr != nil {
 		if err := f.GetBlobErr(containerName, blobName); err != nil {
-			return nil, err
+			return Blob{}, err
 		}
 	}
 	// Like Real, a call whose ctx has ended fails.
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return Blob{}, err
 	}
 
 	f.mu.RLock()
@@ -214,19 +239,19 @@ func (f *Fake) GetBlob(ctx context.Context, containerName, blobName string) ([]b
 
 	container, exists := f.containers[containerName]
 	if !exists {
-		return nil, &azcore.ResponseError{ErrorCode: string(bloberror.ContainerNotFound)}
+		return Blob{}, &azcore.ResponseError{ErrorCode: string(bloberror.ContainerNotFound)}
 	}
 
 	blob, exists := container[blobName]
 	if !exists {
-		return nil, &azcore.ResponseError{ErrorCode: string(bloberror.BlobNotFound)}
+		return Blob{}, &azcore.ResponseError{ErrorCode: string(bloberror.BlobNotFound)}
 	}
 
 	// Return a copy to avoid external modifications
 	dataCopy := make([]byte, len(blob.data))
 	copy(dataCopy, blob.data)
 
-	return dataCopy, nil
+	return Blob{Data: dataCopy, Metadata: copyMetadata(blob.metadata), ETag: blob.etag}, nil
 }
 
 // NewListBlobsFlatPager creates a pager for listing blobs in a container. The pager returns every blob matching
@@ -320,6 +345,7 @@ func (f *Fake) GetContainer(containerName string) map[string]*blobData {
 		copy[k] = &blobData{
 			metadata: v.metadata,
 			data:     v.data,
+			etag:     v.etag,
 		}
 	}
 

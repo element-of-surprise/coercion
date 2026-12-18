@@ -7,8 +7,8 @@ import (
 
 	"github.com/element-of-surprise/coercion/workflow"
 	"github.com/google/uuid"
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
+	"github.com/gostdlib/db/sqlite"
+	"github.com/gostdlib/db/sqlite/sqlitex"
 )
 
 // fieldToSequences converts the "sequences" field in a sqlite row to a list of workflow.Sequences.

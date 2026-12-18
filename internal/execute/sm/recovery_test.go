@@ -227,12 +227,14 @@ func TestFixSeq(t *testing.T) {
 			want: newSequenceWithStateAndActionsRecov(&workflow.State{Status: workflow.Completed}, nil),
 		},
 		{
-			name: "Success: a running sequence with no completed actions is reset",
+			// Finding 1: resetting the interrupted first action must not erase that the sequence was admitted, or a
+			// cancellation request made after this recovery would skip the actions it has left.
+			name: "Success: a running sequence with no completed actions stays running, its actions reset",
 			seq: newSequenceWithStateAndActionsRecov(&workflow.State{Status: workflow.Running, Start: now}, []*workflow.Action{
 				newActionWithStateAndAttempts(&workflow.State{Status: workflow.Running}, nil),
 				newActionWithStateAndAttempts(&workflow.State{Status: workflow.Running}, nil),
 			}),
-			want: newSequenceWithStateAndActionsRecov(&workflow.State{Status: workflow.NotStarted}, []*workflow.Action{
+			want: newSequenceWithStateAndActionsRecov(&workflow.State{Status: workflow.Running, Start: now}, []*workflow.Action{
 				newActionWithStateAndAttempts(&workflow.State{Status: workflow.NotStarted}, nil),
 				newActionWithStateAndAttempts(&workflow.State{Status: workflow.NotStarted}, nil),
 			}),
@@ -324,6 +326,33 @@ func TestFixBlock(t *testing.T) {
 		b    *workflow.Block
 		want *workflow.Block
 	}{
+		{
+			// Finding 1: a block entered before the crash stays entered, even with no sequence started.
+			name: "Success: a running block with no started sequences stays running",
+			b: newBlockWithStateSeqsChecks(&workflow.State{Status: workflow.Running}, []*workflow.Sequence{
+				newSequenceWithStateAndActionsRecov(&workflow.State{Status: workflow.NotStarted}, nil),
+			}, nil, newChecksWithStateAndActionsRecov(&workflow.State{Status: workflow.Running}, []*workflow.Action{newActionWithStateAndAttempts(&workflow.State{Status: workflow.Running}, nil)}), nil, nil),
+			want: newBlockWithStateSeqsChecks(&workflow.State{Status: workflow.Running}, nil, nil, nil, nil, nil),
+		},
+		{
+			// A restart loses the run's cancellation signal, so nothing drains the sequences a failing block admitted.
+			name: "Success: a running block whose ContChecks failed fails though an admitted sequence has actions left",
+			b: newBlockWithStateSeqsChecks(&workflow.State{Status: workflow.Running}, []*workflow.Sequence{
+				newSequenceWithStateAndActionsRecov(&workflow.State{Status: workflow.Running}, []*workflow.Action{
+					newActionWithStateAndAttempts(&workflow.State{Status: workflow.Completed}, nil),
+					newActionWithStateAndAttempts(&workflow.State{Status: workflow.NotStarted}, nil),
+				}),
+			}, nil, newChecksWithStateAndActionsRecov(&workflow.State{Status: workflow.Completed}, nil), newChecksWithStateAndActionsRecov(&workflow.State{Status: workflow.Failed}, nil), nil),
+			want: newBlockWithStateSeqsChecks(&workflow.State{Status: workflow.Failed}, nil, nil, nil, nil, nil),
+		},
+		{
+			name: "Success: a cancelled block keeps its state",
+			b: withDeferredChecks(
+				newBlockWithStateSeqsChecks(&workflow.State{Status: workflow.Cancelled}, nil, nil, nil, nil, nil),
+				newChecksWithStateAndActionsRecov(&workflow.State{Status: workflow.Running}, []*workflow.Action{newActionWithStateAndAttempts(&workflow.State{Status: workflow.Running}, nil)}),
+			),
+			want: newBlockWithStateSeqsChecks(&workflow.State{Status: workflow.Cancelled}, nil, nil, nil, nil, nil),
+		},
 		{
 			name: "Success: a block that is not running is unchanged",
 			b:    newBlockWithStateSeqsChecks(&workflow.State{Status: workflow.Completed}, nil, nil, nil, nil, nil),

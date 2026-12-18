@@ -348,6 +348,10 @@ func TestStart(t *testing.T) {
 			if methodName(fr.req.Next) != methodName(p.states.Start) {
 				t.Errorf("TestStart(%s): Next method in Request is not the expected Start method", test.name)
 			}
+			// A future Cancel reaches the run through its claim's Cancellation.
+			if fr.req.Data.Cancellation == nil {
+				t.Errorf("TestStart(%s): got no Cancellation in the run's Data, want the claim's", test.name)
+			}
 
 			// ran closes inside the runner, before launch releases the claim, so wait for the release first.
 			if waiter, ok := p.running.wait(test.id); ok {

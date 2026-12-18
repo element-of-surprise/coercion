@@ -11,8 +11,8 @@ import (
 	"github.com/element-of-surprise/coercion/workflow/errors"
 	"github.com/go-json-experiment/json"
 	"github.com/google/uuid"
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
+	"github.com/gostdlib/db/sqlite"
+	"github.com/gostdlib/db/sqlite/sqlitex"
 )
 
 // fieldToActions converts the "actions" field in a sqlite row to a list of workflow.Actions.
@@ -37,9 +37,12 @@ func (r reader) fetchActionsByIDs(ctx context.Context, conn *sqlite.Conn, ids []
 
 	actions := make([]*workflow.Action, 0, len(ids))
 
-	query, args := replaceWithIDs(fetchActionsByID, "$ids", ids)
+	query, args, err := bindIDs(sqlitex.NewBuilder().Add(fetchActionsByID), ids).Add(" ORDER BY pos ASC").Build()
+	if err != nil {
+		return nil, fmt.Errorf("couldn't build the actions query: %w", err)
+	}
 
-	err := sqlitex.Execute(
+	err = sqlitex.Execute(
 		conn,
 		query,
 		&sqlitex.ExecOptions{

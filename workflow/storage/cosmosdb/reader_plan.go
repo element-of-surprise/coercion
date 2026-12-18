@@ -13,12 +13,16 @@ import (
 
 // fetchPlan fetches a plan by its id.
 func (p reader) fetchPlan(ctx context.Context, id uuid.UUID) (*workflow.Plan, error) {
+	return p.fetch(ctx, id, false)
+}
+
+func (p reader) fetch(ctx context.Context, id uuid.UUID, headerOnly bool) (*workflow.Plan, error) {
 	k := key(id)
 	res, err := p.client.ReadItem(ctx, k, id.String(), p.defaultIOpts)
 	if err != nil {
 		return nil, fmt.Errorf("couldn't fetch plan: %w", err)
 	}
-	plan, err := p.docToPlan(ctx, &res)
+	plan, err := p.docToPlan(ctx, &res, headerOnly)
 	if err != nil && (isNotFound(err) || errors.IsNotFound(err)) {
 		// The plan document exists, so the plan does; a missing sub-document means storage is damaged, not that the plan
 		// is gone. %v, not %w, so callers do not see a not-found error and give up on a plan that still exists.
@@ -27,7 +31,7 @@ func (p reader) fetchPlan(ctx context.Context, id uuid.UUID) (*workflow.Plan, er
 	return plan, err
 }
 
-func (p reader) docToPlan(ctx context.Context, response *azcosmos.ItemResponse) (*workflow.Plan, error) {
+func (p reader) docToPlan(ctx context.Context, response *azcosmos.ItemResponse, headerOnly bool) (*workflow.Plan, error) {
 	var err error
 	var resp plansEntry
 	if err = unmarshalDoc(response.Value, &resp); err != nil {
@@ -50,6 +54,9 @@ func (p reader) docToPlan(ctx context.Context, response *azcosmos.ItemResponse) 
 	})
 	if !resp.RuntimeUpdate.IsZero() {
 		plan.RuntimeUpdate.Set(resp.RuntimeUpdate)
+	}
+	if headerOnly {
+		return plan, nil
 	}
 	k := key(resp.PlanID)
 	plan.BypassChecks, err = p.idToCheck(ctx, k, resp.BypassChecks)

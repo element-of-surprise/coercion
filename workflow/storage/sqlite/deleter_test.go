@@ -1,15 +1,15 @@
 package sqlite
 
 import (
-	"fmt"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/gostdlib/base/context"
+	"github.com/gostdlib/db/safe"
+	"github.com/gostdlib/db/sqlite"
+	"github.com/gostdlib/db/sqlite/sqlitex"
 	"github.com/kylelemons/godebug/pretty"
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
 
 	"github.com/element-of-surprise/coercion/plugins/registry"
 	"github.com/element-of-surprise/coercion/workflow/storage/sqlite/testing/plugins"
@@ -127,9 +127,13 @@ func planRows(t *testing.T, pool *sqlitex.Pool, id uuid.UUID) map[string]int {
 	}
 	defer pool.Put(conn)
 
-	queries := map[string]string{"plans": "SELECT COUNT(*) FROM plans WHERE id = $id;"}
+	queries := map[string]safe.Query{"plans": safe.NewSafe("SELECT COUNT(*) FROM plans WHERE id = $id;")}
 	for _, table := range objectTables {
-		queries[table] = fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE plan_id = $id;", table)
+		q, _, err := sqlitex.NewBuilder().Add("SELECT COUNT(*) FROM ").Ident(table).Add(" WHERE plan_id = $id;").Build()
+		if err != nil {
+			t.Fatalf("planRows(%s): Build: %s", table, err)
+		}
+		queries[table] = q
 	}
 	out := map[string]int{}
 	for table, q := range queries {

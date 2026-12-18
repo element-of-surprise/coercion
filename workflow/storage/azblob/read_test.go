@@ -1,6 +1,7 @@
 package azblob
 
 import (
+	"bytes"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -40,11 +41,10 @@ func newFakeVault(t *testing.T) (*Vault, *blobops.Fake) {
 	return v, fake
 }
 
-// newRunningPlan creates a plan with one block in v and moves it to Running, the way execution starts a plan.
-func newRunningPlan(t *testing.T, v *Vault) *workflow.Plan {
+// newSubmittedPlan creates a NotStarted plan with one block in v, the way Submit stores a plan.
+func newSubmittedPlan(t *testing.T, v *Vault) *workflow.Plan {
 	t.Helper()
 
-	ctx := t.Context()
 	action := makeAction("action", "action", testPlugins.HelloPluginName, testPlugins.HelloReq{Say: "hello"}, workflow.NotStarted)
 	seq := makeSequence("seq", "seq", []*workflow.Action{action}, workflow.NotStarted)
 	block := makeBlock("block", "block", nil, []*workflow.Sequence{seq}, workflow.NotStarted)
@@ -57,13 +57,21 @@ func newRunningPlan(t *testing.T, v *Vault) *workflow.Plan {
 		}
 	}
 
-	if err := v.Create(ctx, plan); err != nil {
-		t.Fatalf("newRunningPlan: Create: %s", err)
+	if err := v.Create(t.Context(), plan); err != nil {
+		t.Fatalf("newSubmittedPlan: Create: %s", err)
 	}
+	return plan
+}
+
+// newRunningPlan creates a plan with one block in v and moves it to Running, the way execution starts a plan.
+func newRunningPlan(t *testing.T, v *Vault) *workflow.Plan {
+	t.Helper()
+
+	plan := newSubmittedPlan(t, v)
 	setStatus(plan, workflow.Running)
 	// sm.Start records a heartbeat when it marks the plan Running.
 	plan.RuntimeUpdate.Set(time.Now().UTC().Truncate(time.Millisecond))
-	if err := v.UpdatePlan(ctx, plan); err != nil {
+	if err := v.UpdatePlan(t.Context(), plan); err != nil {
 		t.Fatalf("newRunningPlan: UpdatePlan(Running): %s", err)
 	}
 	return plan
@@ -883,5 +891,431 @@ func TestReadShared(t *testing.T) {
 				t.Errorf("TestReadShared: got %v object with plan ID %s, want %s", item.Value.Type(), got, stored.ID)
 			}
 		}
+	}
+}
+
+// TestReadCancelled tests reading a Cancelled plan, including one whose final object upload failed, so Read rebuilds
+// it from its entry and sub-objects.
+func TestReadCancelled(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		// failObject makes the object blob upload of the final write fail, so Read rebuilds the plan from its entry.
+		failObject bool
+		// runningAction leaves the plan's action stored as Running, as a sub-object write that lagged the plan's
+		// final write does.
+		runningAction bool
+		// wantInconsistent means Read must fail with a TypeStorageInconsistent error and Recovery must not repair the
+		// plan's object from it.
+		wantInconsistent bool
+	}{
+		{
+			name: "Success: a cancelled plan reads as Cancelled and is not found by Search",
+		},
+		{
+			// Cancellation lets admitted work finish with its own outcome, so the Running action's outcome is unknown
+			// and must not be invented as Cancelled.
+			name:             "Error: a torn cancellation rebuilt with a lagging Running action is damaged storage",
+			failObject:       true,
+			runningAction:    true,
+			wantInconsistent: true,
+		},
+		{
+			name:       "Success: a torn cancellation rebuilt with no Running object reads as Cancelled with its stored outcomes",
+			failObject: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			v, fake := newFakeVault(t)
+			plan := newRunningPlan(t, v)
+			containerName := containerForPlan("test", plan.ID)
+
+			if test.runningAction {
+				action := plan.Blocks[0].Sequences[0].Actions[0]
+				action.State.Set(workflow.State{Status: workflow.Running, Start: time.Now().UTC()})
+				if err := v.UpdateAction(ctx, action); err != nil {
+					t.Fatalf("TestReadCancelled(%s): UpdateAction(Running): %s", test.name, err)
+				}
+			}
+			if test.failObject {
+				finishWithTornObject(t, v, fake, plan, workflow.Cancelled)
+			} else {
+				setStatus(plan, workflow.Cancelled)
+				if err := v.UpdatePlan(ctx, plan); err != nil {
+					t.Fatalf("TestReadCancelled(%s): UpdatePlan(Cancelled): %s", test.name, err)
+				}
+			}
+
+			if running := searchRunning(t, v); len(running) != 0 {
+				t.Errorf("TestReadCancelled(%s): Search(Running) found %v, want nothing", test.name, running)
+			}
+
+			got, err := v.Read(ctx, plan.ID)
+			if test.wantInconsistent {
+				if !errors.IsStorageInconsistent(err) {
+					t.Fatalf("TestReadCancelled(%s): got Read err == %v, want a TypeStorageInconsistent error", test.name, err)
+				}
+				if err := v.Recovery(ctx); err != nil {
+					t.Fatalf("TestReadCancelled(%s): Recovery: %s", test.name, err)
+				}
+				md, err := fake.GetMetadata(ctx, containerName, planObjectBlobName(plan.ID))
+				if err != nil {
+					t.Fatalf("TestReadCancelled(%s): GetMetadata(object): %s", test.name, err)
+				}
+				pm, err := mapToPlanMeta(md)
+				if err != nil {
+					t.Fatalf("TestReadCancelled(%s): mapToPlanMeta(object): %s", test.name, err)
+				}
+				if pm.State.Status != workflow.Running {
+					t.Errorf("TestReadCancelled(%s): got object status %v after Recovery, want it left Running", test.name, pm.State.Status)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("TestReadCancelled(%s): Read: %s", test.name, err)
+			}
+			if status := got.State.Get().Status; status != workflow.Cancelled {
+				t.Errorf("TestReadCancelled(%s): got status %v, want %v", test.name, status, workflow.Cancelled)
+			}
+			// The action never ran, and a Cancelled Plan keeps each object's own outcome.
+			if status := got.Blocks[0].Sequences[0].Actions[0].State.Get().Status; status != workflow.NotStarted {
+				t.Errorf("TestReadCancelled(%s): got action status %v, want %v", test.name, status, workflow.NotStarted)
+			}
+		})
+	}
+}
+
+// TestUpdatePlanFinalEntry tests that a NotStarted or Running write never reopens a plan whose entry is final, even
+// when it read the plan before the final write landed, while a final write over a final entry still completes.
+func TestUpdatePlanFinalEntry(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		// started makes the plan Running before the snapshot is read.
+		started bool
+		// final is the status stored after the snapshot is read.
+		final workflow.Status
+		// tornFinal makes the object upload of the final write fail.
+		tornFinal bool
+		// write is the status the snapshot is then written with.
+		write   workflow.Status
+		wantErr bool
+	}{
+		{
+			name:    "Error: a Start that read the plan before its pre-start cancellation landed fails",
+			final:   workflow.Cancelled,
+			write:   workflow.Running,
+			wantErr: true,
+		},
+		{
+			name:    "Error: a NotStarted write cannot reopen a cancelled plan",
+			final:   workflow.Cancelled,
+			write:   workflow.NotStarted,
+			wantErr: true,
+		},
+		{
+			name:    "Error: a heartbeat cannot reopen a completed plan",
+			started: true,
+			final:   workflow.Completed,
+			write:   workflow.Running,
+			wantErr: true,
+		},
+		{
+			name:  "Success: a retried cancellation replaces the cancelled entry",
+			final: workflow.Cancelled,
+			write: workflow.Cancelled,
+		},
+		{
+			name:      "Success: a retried final write stores the object its torn write did not",
+			started:   true,
+			final:     workflow.Failed,
+			tornFinal: true,
+			write:     workflow.Failed,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			v, fake := newFakeVault(t)
+			var plan *workflow.Plan
+			if test.started {
+				plan = newRunningPlan(t, v)
+			} else {
+				plan = newSubmittedPlan(t, v)
+			}
+			containerName := containerForPlan("test", plan.ID)
+			entryName := planEntryBlobName(plan.ID)
+			objectName := planObjectBlobName(plan.ID)
+
+			snapshot, err := v.Read(ctx, plan.ID)
+			if err != nil {
+				t.Fatalf("TestUpdatePlanFinalEntry(%s): Read(snapshot): %s", test.name, err)
+			}
+			if test.tornFinal {
+				finishWithTornObject(t, v, fake, plan, test.final)
+			} else {
+				setStatus(plan, test.final)
+				if err := v.UpdatePlan(ctx, plan); err != nil {
+					t.Fatalf("TestUpdatePlanFinalEntry(%s): UpdatePlan(%v): %s", test.name, test.final, err)
+				}
+			}
+			wantEntry, err := fake.GetBlob(ctx, containerName, entryName)
+			if err != nil {
+				t.Fatalf("TestUpdatePlanFinalEntry(%s): GetBlob(entry): %s", test.name, err)
+			}
+			wantObject, err := fake.GetBlob(ctx, containerName, objectName)
+			if err != nil {
+				t.Fatalf("TestUpdatePlanFinalEntry(%s): GetBlob(object): %s", test.name, err)
+			}
+
+			setStatus(snapshot, test.write)
+			err = v.UpdatePlan(ctx, snapshot)
+
+			if test.wantErr {
+				if !errors.Is(err, errors.Error{Category: errors.CatInternal, Type: errors.TypeStorageUpdate}) || !errors.Is(err, errors.ErrPermanent) {
+					t.Fatalf("TestUpdatePlanFinalEntry(%s): got err == %v, want a permanent TypeStorageUpdate error", test.name, err)
+				}
+				gotEntry, err := fake.GetBlob(ctx, containerName, entryName)
+				if err != nil {
+					t.Fatalf("TestUpdatePlanFinalEntry(%s): GetBlob(entry) after UpdatePlan: %s", test.name, err)
+				}
+				gotObject, err := fake.GetBlob(ctx, containerName, objectName)
+				if err != nil {
+					t.Fatalf("TestUpdatePlanFinalEntry(%s): GetBlob(object) after UpdatePlan: %s", test.name, err)
+				}
+				if !bytes.Equal(gotEntry, wantEntry) || !bytes.Equal(gotObject, wantObject) {
+					t.Errorf("TestUpdatePlanFinalEntry(%s): the final plan's blobs were overwritten, want them left as is", test.name)
+				}
+			} else if err != nil {
+				t.Fatalf("TestUpdatePlanFinalEntry(%s): UpdatePlan(%v): %s", test.name, test.write, err)
+			}
+
+			want := test.write
+			if test.wantErr {
+				want = test.final
+			}
+			got, err := v.Read(ctx, plan.ID)
+			if err != nil {
+				t.Fatalf("TestUpdatePlanFinalEntry(%s): Read: %s", test.name, err)
+			}
+			if status := got.State.Get().Status; status != want {
+				t.Errorf("TestUpdatePlanFinalEntry(%s): got status %v, want %v", test.name, status, want)
+			}
+			md, err := fake.GetMetadata(ctx, containerName, objectName)
+			if err != nil {
+				t.Fatalf("TestUpdatePlanFinalEntry(%s): GetMetadata(object): %s", test.name, err)
+			}
+			pm, err := mapToPlanMeta(md)
+			if err != nil {
+				t.Fatalf("TestUpdatePlanFinalEntry(%s): mapToPlanMeta(object): %s", test.name, err)
+			}
+			if pm.State.Status != want {
+				t.Errorf("TestUpdatePlanFinalEntry(%s): got object status %v, want %v", test.name, pm.State.Status, want)
+			}
+			if running := searchRunning(t, v); len(running) != 0 {
+				t.Errorf("TestUpdatePlanFinalEntry(%s): Search(Running) found %v, want nothing", test.name, running)
+			}
+		})
+	}
+}
+
+// TestLateEntryWriteCannotReopenPlan tests that an entry write that read the entry before a cancellation landed fails
+// rather than reopening the plan, as when the service applies a PUT after its call timed out. Both writes are fenced
+// by the version they read, so the one that lands second fails and a Start that loses this race does not launch.
+func TestLateEntryWriteCannotReopenPlan(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		// started makes the plan Running before the late write, which is then a heartbeat. Otherwise it is a Start.
+		started bool
+		// missing deletes the entry before the late write reads it, so the late write is a create.
+		missing bool
+	}{
+		{name: "Error: a Start that read the same version as a pre-start cancellation that landed first fails"},
+		{name: "Error: a delayed heartbeat cannot reopen a cancelled plan", started: true},
+		{name: "Error: a delayed creation cannot reopen a cancelled plan", started: true, missing: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			v, fake := newFakeVault(t)
+			var plan *workflow.Plan
+			if test.started {
+				plan = newRunningPlan(t, v)
+			} else {
+				plan = newSubmittedPlan(t, v)
+			}
+			late, err := v.Read(ctx, plan.ID)
+			if err != nil {
+				t.Fatalf("TestLateEntryWriteCannotReopenPlan(%s): Read: %s", test.name, err)
+			}
+			setStatus(late, workflow.Running)
+			late.RuntimeUpdate.Set(time.Now().UTC().Truncate(time.Millisecond))
+			if test.missing {
+				if err := fake.DeleteBlob(ctx, containerForPlan("test", plan.ID), planEntryBlobName(plan.ID)); err != nil {
+					t.Fatalf("TestLateEntryWriteCannotReopenPlan(%s): DeleteBlob(entry): %s", test.name, err)
+				}
+			}
+
+			// The late write has read the entry. Its PUT reaches the service only after the cancellation, which read
+			// the same version, is stored. Start at the uploader: the late call no longer holds the vault lock.
+			fake.UploadBlobErr = func(_, name string) error {
+				if name != planEntryBlobName(plan.ID) {
+					return nil
+				}
+				fake.UploadBlobErr = nil
+				setStatus(plan, workflow.Cancelled)
+				if err := v.UpdatePlan(ctx, plan); err != nil {
+					t.Errorf("TestLateEntryWriteCannotReopenPlan(%s): UpdatePlan(Cancelled): %s", test.name, err)
+				}
+				return nil
+			}
+			err = v.creator.uploader.uploadPlan(ctx, late, uptUpdate)
+			if !bloberror.HasCode(err, bloberror.ConditionNotMet, bloberror.BlobAlreadyExists) {
+				t.Errorf("TestLateEntryWriteCannotReopenPlan(%s): got late write err == %v, want a failed precondition", test.name, err)
+			}
+
+			got, err := v.Read(ctx, plan.ID)
+			if err != nil {
+				t.Fatalf("TestLateEntryWriteCannotReopenPlan(%s): Read: %s", test.name, err)
+			}
+			if status := got.State.Get().Status; status != workflow.Cancelled {
+				t.Errorf("TestLateEntryWriteCannotReopenPlan(%s): got status %v, want %v", test.name, status, workflow.Cancelled)
+			}
+			if running := searchRunning(t, v); len(running) != 0 {
+				t.Errorf("TestLateEntryWriteCannotReopenPlan(%s): Search(Running) found %v after the cancellation", test.name, running)
+			}
+		})
+	}
+}
+
+// TestUpdatePlanUndecodableEntry tests that a NotStarted or Running write does not replace an entry whose state
+// metadata does not decode, since the entry may be final, while a final write, a write over an entry whose body alone
+// does not decode, and a write with no entry to replace still store the plan.
+func TestUpdatePlanUndecodableEntry(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		// state and body, when set, replace the stored entry's state metadata or bytes. deleteEntry removes the entry.
+		state       string
+		body        []byte
+		deleteEntry bool
+		status      workflow.Status
+		wantErr     bool
+	}{
+		{
+			name:    "Error: a heartbeat over an entry whose state does not decode writes nothing",
+			state:   "not json",
+			status:  workflow.Running,
+			wantErr: true,
+		},
+		{
+			name:   "Success: a final write over an entry whose state does not decode replaces it",
+			state:  "not json",
+			status: workflow.Cancelled,
+		},
+		{
+			// Readers take the plan's state from the entry's metadata, not its body.
+			name:   "Success: a heartbeat over an entry whose body does not decode replaces it",
+			body:   []byte(`{"id": "not json`),
+			status: workflow.Running,
+		},
+		{
+			name:        "Success: a missing entry is written",
+			deleteEntry: true,
+			status:      workflow.Running,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			v, fake := newFakeVault(t)
+			plan := newRunningPlan(t, v)
+			containerName := containerForPlan("test", plan.ID)
+			entryName := planEntryBlobName(plan.ID)
+			objectName := planObjectBlobName(plan.ID)
+
+			if test.deleteEntry {
+				if err := fake.DeleteBlob(ctx, containerName, entryName); err != nil {
+					t.Fatalf("TestUpdatePlanUndecodableEntry(%s): DeleteBlob(entry): %s", test.name, err)
+				}
+			} else {
+				stored, err := fake.GetBlobVersion(ctx, containerName, entryName)
+				if err != nil {
+					t.Fatalf("TestUpdatePlanUndecodableEntry(%s): GetBlobVersion(entry): %s", test.name, err)
+				}
+				if test.state != "" {
+					stored.Metadata[mdKeyState] = toPtr(test.state)
+				}
+				if test.body != nil {
+					stored.Data = test.body
+				}
+				if err := fake.UploadBlob(ctx, containerName, entryName, stored.Metadata, stored.Data); err != nil {
+					t.Fatalf("TestUpdatePlanUndecodableEntry(%s): UploadBlob(entry): %s", test.name, err)
+				}
+			}
+			wantEntry, _ := fake.GetBlob(ctx, containerName, entryName)
+			wantObject, err := fake.GetBlob(ctx, containerName, objectName)
+			if err != nil {
+				t.Fatalf("TestUpdatePlanUndecodableEntry(%s): GetBlob(object): %s", test.name, err)
+			}
+
+			if test.status != workflow.Running {
+				setStatus(plan, test.status)
+			}
+			plan.RuntimeUpdate.Set(time.Now().UTC().Add(time.Second).Truncate(time.Millisecond))
+			err = v.UpdatePlan(ctx, plan)
+
+			gotEntry, gErr := fake.GetBlob(ctx, containerName, entryName)
+			if gErr != nil {
+				t.Fatalf("TestUpdatePlanUndecodableEntry(%s): GetBlob(entry) after UpdatePlan: %s", test.name, gErr)
+			}
+			gotObject, gErr := fake.GetBlob(ctx, containerName, objectName)
+			if gErr != nil {
+				t.Fatalf("TestUpdatePlanUndecodableEntry(%s): GetBlob(object) after UpdatePlan: %s", test.name, gErr)
+			}
+
+			if test.wantErr {
+				if !errors.IsStorageInconsistent(err) || !errors.Is(err, errors.ErrPermanent) {
+					t.Fatalf("TestUpdatePlanUndecodableEntry(%s): got err == %v, want a permanent TypeStorageInconsistent error", test.name, err)
+				}
+				if !bytes.Equal(gotEntry, wantEntry) || !bytes.Equal(gotObject, wantObject) {
+					t.Errorf("TestUpdatePlanUndecodableEntry(%s): the plan's blobs were overwritten, want them left as is", test.name)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("TestUpdatePlanUndecodableEntry(%s): UpdatePlan: %s", test.name, err)
+			}
+
+			got, err := v.Read(ctx, plan.ID)
+			if err != nil {
+				t.Fatalf("TestUpdatePlanUndecodableEntry(%s): Read: %s", test.name, err)
+			}
+			if status := got.State.Get().Status; status != test.status {
+				t.Errorf("TestUpdatePlanUndecodableEntry(%s): got status %v, want %v", test.name, status, test.status)
+			}
+			if bytes.Equal(gotObject, wantObject) {
+				t.Errorf("TestUpdatePlanUndecodableEntry(%s): object blob was not written", test.name)
+			}
+		})
 	}
 }

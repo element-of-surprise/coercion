@@ -1,16 +1,22 @@
 package blobops
 
 import (
+	"bytes"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"strings"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/streaming"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
+	"github.com/google/uuid"
 	"github.com/gostdlib/base/values/sizes"
 
 	"github.com/element-of-surprise/coercion/workflow/context"
@@ -79,6 +85,13 @@ func final(ctx context.Context, err error) error {
 	return fmt.Errorf("%w: %w", err, errors.ErrPermanent)
 }
 
+// Blob holds one version's body, metadata and ETag. On a conditional upload ETag is the expected prior version.
+type Blob struct {
+	Data     []byte
+	Metadata map[string]*string
+	ETag     azcore.ETag
+}
+
 // Ops defines operations for interacting with Azure Blob Storage.
 type Ops interface {
 	// CreateContainer creates a container.
@@ -89,12 +102,16 @@ type Ops interface {
 	ContainerExists(ctx context.Context, containerName string) (bool, error)
 	// UploadBlob uploads a blob with the given metadata and data. md can be nil.
 	UploadBlob(ctx context.Context, containerName, blobName string, md map[string]*string, data []byte) error
+	// UploadBlobIfUnchanged replaces only the given version. An empty ETag creates only if the blob is absent.
+	UploadBlobIfUnchanged(ctx context.Context, containerName, blobName string, b Blob) error
 	// DeleteBlob deletes the specified blob from the given container.
 	DeleteBlob(ctx context.Context, containerName string, blobName string) error
 	// GetMetadata retrieves the metadata of a blob.
 	GetMetadata(ctx context.Context, containerName, blobName string) (map[string]*string, error)
 	// GetBlob downloads the blob data.
 	GetBlob(ctx context.Context, containerName, blobName string) ([]byte, error)
+	// GetBlobVersion downloads the body, metadata and ETag from the same version.
+	GetBlobVersion(ctx context.Context, containerName, blobName string) (Blob, error)
 
 	// NewListBlobsFlatPager creates a pager for listing blobs in a container.
 	// Returns a pager that can be used to iterate through blob listings. Fetch pages with NextListPage.
@@ -164,14 +181,55 @@ func (r *Real) EnsureContainer(ctx context.Context, containerName string) error 
 
 // UploadBlob uploads a blob. The upload is not abandoned when ctx ends.
 func (r *Real) UploadBlob(ctx context.Context, containerName, blobName string, md map[string]*string, data []byte) error {
-	ctx = context.WithoutCancel(ctx)
-	opts := &azblob.UploadBufferOptions{
-		Metadata: md,
+	return r.uploadBlob(ctx, containerName, blobName, Blob{Metadata: md, Data: data}, nil)
+}
+
+func (r *Real) UploadBlobIfUnchanged(ctx context.Context, containerName, blobName string, b Blob) error {
+	cond := &blob.ModifiedAccessConditions{IfMatch: &b.ETag}
+	if b.ETag == "" {
+		cond = &blob.ModifiedAccessConditions{IfNoneMatch: toPtr(azcore.ETagAny)}
 	}
-	if _, err := r.Client.UploadBuffer(ctx, containerName, blobName, data, opts); err != nil {
-		return final(ctx, fmt.Errorf("failed to upload blob %s: %w", blobName, err))
+	return r.uploadBlob(ctx, containerName, blobName, b, &blob.AccessConditions{ModifiedAccessConditions: cond})
+}
+
+func (r *Real) uploadBlob(ctx context.Context, containerName, blobName string, b Blob, cond *blob.AccessConditions) error {
+	ctx = context.WithoutCancel(ctx)
+	var err error
+	if cond != nil && len(b.Data) > blockblob.MaxUploadBlobBytes {
+		client := r.Client.ServiceClient().NewContainerClient(containerName).NewBlockBlobClient(blobName)
+		err = uploadConditionalBlocks(ctx, client, b.Data, &blockblob.CommitBlockListOptions{Metadata: b.Metadata, AccessConditions: cond})
+	} else {
+		_, err = r.Client.UploadBuffer(ctx, containerName, blobName, b.Data, &azblob.UploadBufferOptions{
+			Metadata: b.Metadata, AccessConditions: cond,
+		})
+	}
+	if err != nil {
+		return errors.E(ctx, errors.CatInternal, errors.TypeStoragePut, final(ctx, fmt.Errorf("failed to upload blob %s: %w", blobName, err)))
 	}
 	return nil
+}
+
+// UploadBuffer omits access conditions from its multipart commit. Stage private blocks, then publish them with the
+// condition on the commit itself. Use UUID strings like UploadBuffer: Azure requires block IDs of the same length
+// for a blob, including when updating an entry originally uploaded by UploadBuffer.
+func uploadConditionalBlocks(ctx context.Context, client *blockblob.Client, data []byte, opts *blockblob.CommitBlockListOptions) error {
+	size := max(int(blob.DefaultDownloadBlockSize), 1+(len(data)-1)/blockblob.MaxBlocks)
+	var ids []string
+	for len(data) > 0 {
+		id, err := uuid.NewRandom()
+		if err != nil {
+			return err
+		}
+		blockID := base64.StdEncoding.EncodeToString([]byte(id.String()))
+		n := min(len(data), size)
+		if _, err := client.StageBlock(ctx, blockID, streaming.NopCloser(bytes.NewReader(data[:n])), nil); err != nil {
+			return err
+		}
+		ids = append(ids, blockID)
+		data = data[n:]
+	}
+	_, err := client.CommitBlockList(ctx, ids, opts)
+	return err
 }
 
 // NewListBlobsFlatPager creates a new pager to list blobs in a container.
@@ -203,18 +261,27 @@ func (r *Real) GetMetadata(ctx context.Context, containerName, blobName string) 
 // GetBlob downloads the blob data. A body read that fails part way is resumed from where it failed, up to bodyRetries
 // times.
 func (r *Real) GetBlob(ctx context.Context, containerName, blobName string) ([]byte, error) {
+	b, err := r.GetBlobVersion(ctx, containerName, blobName)
+	return b.Data, err
+}
+
+func (r *Real) GetBlobVersion(ctx context.Context, containerName, blobName string) (Blob, error) {
 	resp, err := r.Client.DownloadStream(ctx, containerName, blobName, nil)
 	if err != nil {
-		return nil, final(ctx, fmt.Errorf("failed to download blob(%s/%s): %w", containerName, blobName, err))
+		return Blob{}, errors.E(ctx, errors.CatInternal, errors.TypeStorageGet, final(ctx, fmt.Errorf("failed to download blob(%s/%s): %w", containerName, blobName, err)))
 	}
 	body := resp.NewRetryReader(ctx, &blob.RetryReaderOptions{MaxRetries: bodyRetries})
 	defer body.Close()
 
 	data, err := io.ReadAll(body)
 	if err != nil {
-		return nil, final(ctx, fmt.Errorf("failed to read blob(%s/%s): %w", containerName, blobName, err))
+		return Blob{}, errors.E(ctx, errors.CatInternal, errors.TypeStorageGet, final(ctx, fmt.Errorf("failed to read blob(%s/%s): %w", containerName, blobName, err)))
 	}
-	return data, nil
+	b := Blob{Data: data, Metadata: resp.Metadata}
+	if resp.ETag != nil {
+		b.ETag = *resp.ETag
+	}
+	return b, nil
 }
 
 // IsNotFound returns true if the error is a not found error.

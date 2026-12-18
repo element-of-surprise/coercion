@@ -8,8 +8,8 @@ import (
 
 	"github.com/element-of-surprise/coercion/workflow"
 	"github.com/google/uuid"
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
+	"github.com/gostdlib/db/sqlite"
+	"github.com/gostdlib/db/sqlite/sqlitex"
 )
 
 // fieldToCheck reads a field from the statement and returns a workflow.Checks  object. stmt must be

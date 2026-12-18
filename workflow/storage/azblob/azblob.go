@@ -224,7 +224,7 @@ func (v *Vault) CreateOrphanedEntry(ctx context.Context, p *workflow.Plan) error
 	}
 
 	// Upload only the entry blob (no object blob)
-	if err := v.creator.uploader.uploadPlanEntry(ctx, p, md); err != nil {
+	if err := v.creator.uploader.uploadPlanEntry(ctx, p, md, ""); err != nil {
 		return err
 	}
 

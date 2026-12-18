@@ -9,7 +9,8 @@ import (
 	"github.com/element-of-surprise/coercion/workflow/errors"
 
 	"github.com/google/uuid"
-	"zombiezen.com/go/sqlite"
+	"github.com/gostdlib/db/safe"
+	"github.com/gostdlib/db/sqlite"
 )
 
 const insertDeferredActions = `
@@ -28,7 +29,7 @@ func commitDeferredActions(ctx context.Context, conn *sqlite.Conn, planID uuid.U
 	}
 
 	stmt := Stmt{}
-	stmt.Query(insertDeferredActions)
+	stmt.Query(safe.NewSafe(insertDeferredActions))
 
 	var batches []byte
 	var err error
@@ -86,7 +87,7 @@ const insertDeferBatch = `
 
 func commitDeferBatch(ctx context.Context, conn *sqlite.Conn, planID, daID uuid.UUID, pos int, batch *workflow.DeferBatch, capture *CaptureStmts) error {
 	stmt := Stmt{}
-	stmt.Query(insertDeferBatch)
+	stmt.Query(safe.NewSafe(insertDeferBatch))
 
 	var actions []byte
 	var err error

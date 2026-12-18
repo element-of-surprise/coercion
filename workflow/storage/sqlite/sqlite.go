@@ -24,8 +24,9 @@ import (
 	"github.com/element-of-surprise/coercion/workflow/errors"
 	"github.com/element-of-surprise/coercion/workflow/storage"
 
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
+	"github.com/gostdlib/db/safe"
+	"github.com/gostdlib/db/sqlite"
+	"github.com/gostdlib/db/sqlite/sqlitex"
 
 	_ "embed"
 )
@@ -191,8 +192,7 @@ func addColumns(conn *sqlite.Conn) error {
 		if has {
 			continue
 		}
-		q := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s;", c.table, c.name, c.def)
-		if err := sqlitex.ExecuteTransient(conn, q, &sqlitex.ExecOptions{}); err != nil {
+		if err := sqlitex.ExecuteTransient(conn, c.add, &sqlitex.ExecOptions{}); err != nil {
 			return fmt.Errorf("couldn't add column %s to table %s: %w", c.name, c.table, err)
 		}
 	}
@@ -204,7 +204,7 @@ func hasColumn(conn *sqlite.Conn, table, column string) (bool, error) {
 	found := false
 	err := sqlitex.Execute(
 		conn,
-		`SELECT 1 FROM pragma_table_info($table) WHERE name = $column;`,
+		safe.NewSafe(`SELECT 1 FROM pragma_table_info($table) WHERE name = $column;`),
 		&sqlitex.ExecOptions{
 			Named: map[string]any{"$table": table, "$column": column},
 			ResultFunc: func(stmt *sqlite.Stmt) error {

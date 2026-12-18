@@ -106,8 +106,7 @@ func (e *Plans) resumeOrExit(ctx context.Context, id uuid.UUID, restartAt time.T
 // the claim go. It then takes the claim itself before reading storage and keeps it, as Start and Resume do, so a
 // concurrent Resume cannot start the Plan between the read and the caller's decision to exit. A Plan that cannot be
 // read counts as stranded: storage is still failing, and a new process retries it. A Plan whose storage is
-// inconsistent does not: a new process could not read it either. If ctx ends, the process is
-// shutting down and nothing is stranded.
+// inconsistent does not: a new process could not read it either. If ctx ends, the process is shutting down.
 func (e *Plans) stranded(ctx context.Context, id uuid.UUID) *claim {
 	var c *claim
 	for {
@@ -126,7 +125,7 @@ func (e *Plans) stranded(ctx context.Context, id uuid.UUID) *claim {
 			return nil
 		}
 		// waiter is only closed, so anything but a close is a shutdown.
-		if _, r := chans.Get(ctx, c.waiter); !r.Closed() {
+		if _, r := chans.Get(ctx, c.done.Done()); !r.Closed() {
 			return nil
 		}
 	}

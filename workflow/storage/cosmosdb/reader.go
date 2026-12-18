@@ -66,10 +66,22 @@ func (r reader) Exists(ctx context.Context, id uuid.UUID) (bool, error) {
 // Read returns a Plan from the storage. Retries are bounded by ctx: a read changes nothing, so cutting one short is
 // safe.
 func (r reader) Read(ctx context.Context, id uuid.UUID) (*workflow.Plan, error) {
+	return r.read(ctx, id, false)
+}
+
+// readHeader reads only the document that contains the search fields, not every child in the Plan.
+func (r reader) readHeader(ctx context.Context, id uuid.UUID) (*workflow.Plan, error) {
+	return r.read(ctx, id, true)
+}
+
+func (r reader) read(ctx context.Context, id uuid.UUID, headerOnly bool) (*workflow.Plan, error) {
 	var plan *workflow.Plan
 	fetchPlan := func(ctx context.Context, rec exponential.Record) error {
+		// Lock per attempt, not across backoff waits, so a failed read does not stall other operations.
+		r.mu.RLock()
+		defer r.mu.RUnlock()
 		var err error
-		plan, err = r.fetchPlanLocked(ctx, id)
+		plan, err = r.fetch(ctx, id, headerOnly)
 		switch {
 		case err == nil:
 			return nil
@@ -89,16 +101,6 @@ func (r reader) Read(ctx context.Context, id uuid.UUID) (*workflow.Plan, error) 
 		return nil, errors.E(ctx, errors.CatInternal, errors.TypeStorageGet, fmt.Errorf("failed to fetch plan: %w", err))
 	}
 	return plan, nil
-}
-
-// fetchPlanLocked is fetchPlan under the read lock, so a writer cannot change the plan's documents during one attempt.
-// Read takes the lock per attempt, not across its backoff waits, so a slow or failing read does not stall writers
-// (and, behind a waiting writer, every other reader) for the whole retry window.
-func (r reader) fetchPlanLocked(ctx context.Context, id uuid.UUID) (*workflow.Plan, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	return r.fetchPlan(ctx, id)
 }
 
 const searchKeyStr = "planSearch"
