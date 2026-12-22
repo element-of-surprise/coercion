@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"reflect"
 
+	"github.com/element-of-surprise/coercion/internal/pluginjson"
 	"github.com/go-json-experiment/json"
 	"github.com/google/uuid"
 	"github.com/gostdlib/base/concurrency/sync"
@@ -568,7 +569,7 @@ func (r reader) fixActions(ctx context.Context, plan *workflow.Plan) error {
 
 		// Fix Action.Req
 		if action.Req != nil {
-			reqBytes, err := json.Marshal(action.Req)
+			reqBytes, err := json.Marshal(action.Req, pluginjson.LegacyFormatTags())
 			if err != nil {
 				return fmt.Errorf("failed to marshal req: %w", err)
 			}
@@ -576,11 +577,11 @@ func (r reader) fixActions(ctx context.Context, plan *workflow.Plan) error {
 			req := plug.Request()
 			if req != nil {
 				if reflect.TypeOf(req).Kind() != reflect.Pointer {
-					if err := json.Unmarshal(reqBytes, &req); err != nil {
+					if err := json.Unmarshal(reqBytes, &req, pluginjson.LegacyFormatTags()); err != nil {
 						return errUndecodable(ctx, fmt.Sprintf("action(%s) request", action.ID), err)
 					}
 				} else {
-					if err := json.Unmarshal(reqBytes, req); err != nil {
+					if err := json.Unmarshal(reqBytes, req, pluginjson.LegacyFormatTags()); err != nil {
 						return errUndecodable(ctx, fmt.Sprintf("action(%s) request", action.ID), err)
 					}
 				}
@@ -594,7 +595,7 @@ func (r reader) fixActions(ctx context.Context, plan *workflow.Plan) error {
 		attempts := action.Attempts.Get()
 		for i := range attempts {
 			if attempts[i].Resp != nil {
-				respBytes, err := json.Marshal(attempts[i].Resp)
+				respBytes, err := json.Marshal(attempts[i].Resp, pluginjson.LegacyFormatTags())
 				if err != nil {
 					return fmt.Errorf("failed to marshal attempt resp: %w", err)
 				}
@@ -602,11 +603,11 @@ func (r reader) fixActions(ctx context.Context, plan *workflow.Plan) error {
 				resp := plug.Response()
 				if resp != nil {
 					if reflect.TypeOf(resp).Kind() != reflect.Pointer {
-						if err := json.Unmarshal(respBytes, &resp); err != nil {
+						if err := json.Unmarshal(respBytes, &resp, pluginjson.LegacyFormatTags()); err != nil {
 							return errUndecodable(ctx, fmt.Sprintf("action(%s) attempt response", action.ID), err)
 						}
 					} else {
-						if err := json.Unmarshal(respBytes, resp); err != nil {
+						if err := json.Unmarshal(respBytes, resp, pluginjson.LegacyFormatTags()); err != nil {
 							return errUndecodable(ctx, fmt.Sprintf("action(%s) attempt response", action.ID), err)
 						}
 					}

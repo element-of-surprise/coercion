@@ -7,6 +7,7 @@ import (
 
 	"github.com/gostdlib/base/context"
 
+	"github.com/element-of-surprise/coercion/internal/pluginjson"
 	"github.com/element-of-surprise/coercion/workflow"
 	"github.com/element-of-surprise/coercion/workflow/errors"
 	"github.com/go-json-experiment/json"
@@ -124,11 +125,11 @@ func (r reader) actionRowToAction(ctx context.Context, stmt *sqlite.Stmt) (*work
 		req := plug.Request()
 		if req != nil {
 			if reflect.TypeOf(req).Kind() != reflect.Pointer {
-				if err := json.Unmarshal(b, &req); err != nil {
+				if err := json.Unmarshal(b, &req, pluginjson.LegacyFormatTags()); err != nil {
 					return nil, errUndecodable(ctx, "req", err)
 				}
 			} else {
-				if err := json.Unmarshal(b, req); err != nil {
+				if err := json.Unmarshal(b, req, pluginjson.LegacyFormatTags()); err != nil {
 					return nil, errUndecodable(ctx, "req", err)
 				}
 			}

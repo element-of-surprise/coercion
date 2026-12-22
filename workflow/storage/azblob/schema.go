@@ -8,11 +8,13 @@ import (
 	"time"
 	"unique"
 
+	"github.com/element-of-surprise/coercion/internal/pluginjson"
 	"github.com/element-of-surprise/coercion/plugins"
 	"github.com/element-of-surprise/coercion/plugins/registry"
 	"github.com/element-of-surprise/coercion/workflow"
 	"github.com/element-of-surprise/coercion/workflow/errors"
 	"github.com/element-of-surprise/coercion/workflow/storage"
+	"github.com/element-of-surprise/coercion/workflow/utils/isoduration"
 	"github.com/go-json-experiment/json"
 	"github.com/go-json-experiment/json/jsontext"
 	"github.com/google/uuid"
@@ -209,40 +211,40 @@ type planEntry struct {
 
 // blocksEntry represents a Block object in blob storage.
 type blocksEntry struct {
-	Type              workflow.ObjectType `json:"type"`
-	ID                uuid.UUID           `json:"id"`
-	Key               uuid.UUID           `json:"key,omitempty"`
-	PlanID            uuid.UUID           `json:"planID"`
-	Name              string              `json:"name"`
-	Descr             string              `json:"descr"`
-	Pos               int                 `json:"pos"`
-	EntranceDelay     time.Duration       `json:"entranceDelay,omitempty,format:iso8601"`
-	ExitDelay         time.Duration       `json:"exitDelay,omitempty,format:iso8601"`
-	BypassIfBypassed  []uuid.UUID         `json:"bypassIfBypassed,omitempty"`
-	BypassChecks      uuid.UUID           `json:"bypassChecks,omitempty"`
-	PreChecks         uuid.UUID           `json:"preChecks,omitempty"`
-	PostChecks        uuid.UUID           `json:"postChecks,omitempty"`
-	ContChecks        uuid.UUID           `json:"contChecks,omitempty"`
-	DeferredChecks    uuid.UUID           `json:"deferredChecks,omitempty"`
-	Sequences         []uuid.UUID         `json:"sequences,omitempty"`
-	Concurrency       int                 `json:"concurrency"`
-	ToleratedFailures int                 `json:"toleratedFailures"`
-	StateStatus       workflow.Status     `json:"stateStatus"`
-	StateStart        time.Time           `json:"stateStart,omitzero"`
-	StateEnd          time.Time           `json:"stateEnd,omitzero"`
+	Type              workflow.ObjectType  `json:"type"`
+	ID                uuid.UUID            `json:"id"`
+	Key               uuid.UUID            `json:"key,omitempty"`
+	PlanID            uuid.UUID            `json:"planID"`
+	Name              string               `json:"name"`
+	Descr             string               `json:"descr"`
+	Pos               int                  `json:"pos"`
+	EntranceDelay     isoduration.Duration `json:"entranceDelay,omitempty"`
+	ExitDelay         isoduration.Duration `json:"exitDelay,omitempty"`
+	BypassIfBypassed  []uuid.UUID          `json:"bypassIfBypassed,omitempty"`
+	BypassChecks      uuid.UUID            `json:"bypassChecks,omitempty"`
+	PreChecks         uuid.UUID            `json:"preChecks,omitempty"`
+	PostChecks        uuid.UUID            `json:"postChecks,omitempty"`
+	ContChecks        uuid.UUID            `json:"contChecks,omitempty"`
+	DeferredChecks    uuid.UUID            `json:"deferredChecks,omitempty"`
+	Sequences         []uuid.UUID          `json:"sequences,omitempty"`
+	Concurrency       int                  `json:"concurrency"`
+	ToleratedFailures int                  `json:"toleratedFailures"`
+	StateStatus       workflow.Status      `json:"stateStatus"`
+	StateStart        time.Time            `json:"stateStart,omitzero"`
+	StateEnd          time.Time            `json:"stateEnd,omitzero"`
 }
 
 // checksEntry represents a Checks object in blob storage.
 type checksEntry struct {
-	Type        workflow.ObjectType `json:"type"`
-	ID          uuid.UUID           `json:"id"`
-	Key         uuid.UUID           `json:"key,omitempty"`
-	PlanID      uuid.UUID           `json:"planID"`
-	Actions     []uuid.UUID         `json:"actions,omitempty"`
-	Delay       time.Duration       `json:"delay,omitempty,format:iso8601"`
-	StateStatus workflow.Status     `json:"stateStatus"`
-	StateStart  time.Time           `json:"stateStart,omitzero"`
-	StateEnd    time.Time           `json:"stateEnd,omitzero"`
+	Type        workflow.ObjectType  `json:"type"`
+	ID          uuid.UUID            `json:"id"`
+	Key         uuid.UUID            `json:"key,omitempty"`
+	PlanID      uuid.UUID            `json:"planID"`
+	Actions     []uuid.UUID          `json:"actions,omitempty"`
+	Delay       isoduration.Duration `json:"delay,omitempty"`
+	StateStatus workflow.Status      `json:"stateStatus"`
+	StateStart  time.Time            `json:"stateStart,omitzero"`
+	StateEnd    time.Time            `json:"stateEnd,omitzero"`
 }
 
 // sequencesEntry represents a Sequence object in blob storage.
@@ -262,21 +264,21 @@ type sequencesEntry struct {
 
 // actionsEntry represents an Action object in blob storage.
 type actionsEntry struct {
-	Type        workflow.ObjectType `json:"type"`
-	ID          uuid.UUID           `json:"id"`
-	Key         uuid.UUID           `json:"key,omitempty"`
-	PlanID      uuid.UUID           `json:"planID"`
-	Name        string              `json:"name"`
-	Descr       string              `json:"descr"`
-	Pos         int                 `json:"pos"`
-	Plugin      string              `json:"plugin"`
-	Timeout     time.Duration       `json:"timeout,format:iso8601"`
-	Retries     int                 `json:"retries"`
-	Req         []byte              `json:"req,omitempty"`
-	Attempts    []byte              `json:"attempts,omitempty"`
-	StateStatus workflow.Status     `json:"stateStatus"`
-	StateStart  time.Time           `json:"stateStart,omitzero"`
-	StateEnd    time.Time           `json:"stateEnd,omitzero"`
+	Type        workflow.ObjectType  `json:"type"`
+	ID          uuid.UUID            `json:"id"`
+	Key         uuid.UUID            `json:"key,omitempty"`
+	PlanID      uuid.UUID            `json:"planID"`
+	Name        string               `json:"name"`
+	Descr       string               `json:"descr"`
+	Pos         int                  `json:"pos"`
+	Plugin      string               `json:"plugin"`
+	Timeout     isoduration.Duration `json:"timeout"`
+	Retries     int                  `json:"retries"`
+	Req         []byte               `json:"req,omitempty"`
+	Attempts    []byte               `json:"attempts,omitempty"`
+	StateStatus workflow.Status      `json:"stateStatus"`
+	StateStart  time.Time            `json:"stateStart,omitzero"`
+	StateEnd    time.Time            `json:"stateEnd,omitzero"`
 }
 
 // planToPlanEntry converts a workflow.Plan to a planEntry (lightweight, IDs only).
@@ -353,8 +355,8 @@ func blockToEntry(b *workflow.Block, pos int) (blocksEntry, error) {
 		Name:              b.Name,
 		Descr:             b.Descr,
 		Pos:               pos,
-		EntranceDelay:     b.EntranceDelay,
-		ExitDelay:         b.ExitDelay,
+		EntranceDelay:     isoduration.Duration(b.EntranceDelay),
+		ExitDelay:         isoduration.Duration(b.ExitDelay),
 		BypassIfBypassed:  b.BypassIfBypassed,
 		Concurrency:       b.Concurrency,
 		ToleratedFailures: b.ToleratedFailures,
@@ -399,8 +401,8 @@ func entryToBlock(entry blocksEntry) (*workflow.Block, error) {
 		Key:               entry.Key,
 		Name:              entry.Name,
 		Descr:             entry.Descr,
-		EntranceDelay:     entry.EntranceDelay,
-		ExitDelay:         entry.ExitDelay,
+		EntranceDelay:     time.Duration(entry.EntranceDelay),
+		ExitDelay:         time.Duration(entry.ExitDelay),
 		BypassIfBypassed:  entry.BypassIfBypassed,
 		Concurrency:       entry.Concurrency,
 		ToleratedFailures: entry.ToleratedFailures,
@@ -429,7 +431,7 @@ func checksToEntry(c *workflow.Checks) (checksEntry, error) {
 		ID:          c.ID,
 		Key:         c.Key,
 		PlanID:      c.GetPlanID(),
-		Delay:       c.Delay,
+		Delay:       isoduration.Duration(c.Delay),
 		StateStatus: workflow.NotStarted,
 	}
 
@@ -452,7 +454,7 @@ func entryToChecks(entry checksEntry) (*workflow.Checks, error) {
 	c := &workflow.Checks{
 		ID:    entry.ID,
 		Key:   entry.Key,
-		Delay: entry.Delay,
+		Delay: time.Duration(entry.Delay),
 	}
 	c.State.Set(workflow.State{
 		Status: entry.StateStatus,
@@ -536,7 +538,7 @@ func actionToEntry(a *workflow.Action, pos int) (actionsEntry, error) {
 		Descr:       a.Descr,
 		Pos:         pos,
 		Plugin:      a.Plugin,
-		Timeout:     a.Timeout,
+		Timeout:     isoduration.Duration(a.Timeout),
 		Retries:     a.Retries,
 		StateStatus: workflow.NotStarted,
 	}
@@ -550,7 +552,7 @@ func actionToEntry(a *workflow.Action, pos int) (actionsEntry, error) {
 	// Marshal Req and Attempts to JSON bytes
 	var err error
 	if a.Req != nil {
-		entry.Req, err = json.Marshal(a.Req)
+		entry.Req, err = json.Marshal(a.Req, pluginjson.LegacyFormatTags())
 		if err != nil {
 			return actionsEntry{}, fmt.Errorf("failed to marshal action request: %w", err)
 		}
@@ -571,7 +573,7 @@ func actionToEntry(a *workflow.Action, pos int) (actionsEntry, error) {
 func entryToAction(ctx context.Context, reg *registry.Register, response []byte) (*workflow.Action, error) {
 	var err error
 	var resp actionsEntry
-	if err = json.Unmarshal(response, &resp); err != nil {
+	if err = json.Unmarshal(response, &resp, pluginjson.LegacyFormatTags()); err != nil {
 		return nil, errUndecodable(ctx, "failed to unmarshal action", err)
 	}
 
@@ -581,7 +583,7 @@ func entryToAction(ctx context.Context, reg *registry.Register, response []byte)
 		Name:    resp.Name,
 		Descr:   resp.Descr,
 		Plugin:  resp.Plugin,
-		Timeout: resp.Timeout,
+		Timeout: time.Duration(resp.Timeout),
 		Retries: resp.Retries,
 	}
 	a.State.Set(workflow.State{
@@ -600,11 +602,11 @@ func entryToAction(ctx context.Context, reg *registry.Register, response []byte)
 		req := plug.Request()
 		if req != nil {
 			if reflect.TypeOf(req).Kind() != reflect.Pointer {
-				if err := json.Unmarshal(b, &req); err != nil {
+				if err := json.Unmarshal(b, &req, pluginjson.LegacyFormatTags()); err != nil {
 					return nil, errUndecodable(ctx, fmt.Sprintf("action(%s) request", a.ID), err)
 				}
 			} else {
-				if err := json.Unmarshal(b, req); err != nil {
+				if err := json.Unmarshal(b, req, pluginjson.LegacyFormatTags()); err != nil {
 					return nil, errUndecodable(ctx, fmt.Sprintf("action(%s) request", a.ID), err)
 				}
 			}

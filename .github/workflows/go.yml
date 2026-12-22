@@ -48,8 +48,6 @@ jobs:
           go-version-file: go.mod
 
       - name: Test
-        # The recovery tests sleep through a 5 minute action by design, so a run takes about 10 minutes locally with
-        # -race. That is go test's default timeout, so raise it.
         run: go test -race -timeout 45m ./internal/etoe/...
 
   govulncheck_job:

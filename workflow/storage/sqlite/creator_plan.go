@@ -6,6 +6,7 @@ import (
 
 	"github.com/gostdlib/base/context"
 
+	"github.com/element-of-surprise/coercion/internal/pluginjson"
 	"github.com/element-of-surprise/coercion/plugins"
 	"github.com/element-of-surprise/coercion/workflow"
 	"github.com/element-of-surprise/coercion/workflow/errors"
@@ -357,7 +358,7 @@ func commitAction(ctx context.Context, conn *sqlite.Conn, planID uuid.UUID, pos 
 	stmt := Stmt{}
 	stmt.Query(safe.NewSafe(insertAction))
 
-	req, err := json.Marshal(action.Req)
+	req, err := json.Marshal(action.Req, pluginjson.LegacyFormatTags())
 	if err != nil {
 		return fmt.Errorf("commitAction: %w", err)
 	}

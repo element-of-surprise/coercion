@@ -2,6 +2,7 @@ package cosmosdb
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/gostdlib/base/context"
 
@@ -46,8 +47,8 @@ func (p reader) docToBlock(ctx context.Context, response *azcosmos.ItemResponse)
 		Key:               resp.Key,
 		Name:              resp.Name,
 		Descr:             resp.Descr,
-		EntranceDelay:     resp.EntranceDelay,
-		ExitDelay:         resp.ExitDelay,
+		EntranceDelay:     time.Duration(resp.EntranceDelay),
+		ExitDelay:         time.Duration(resp.ExitDelay),
 		BypassIfBypassed:  resp.BypassIfBypassed,
 		Concurrency:       resp.Concurrency,
 		ToleratedFailures: resp.ToleratedFailures,

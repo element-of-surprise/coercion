@@ -7,9 +7,11 @@ import (
 
 	"github.com/gostdlib/base/context"
 
+	"github.com/element-of-surprise/coercion/internal/pluginjson"
 	"github.com/element-of-surprise/coercion/plugins"
 	"github.com/element-of-surprise/coercion/workflow"
 	"github.com/element-of-surprise/coercion/workflow/errors"
+	"github.com/element-of-surprise/coercion/workflow/utils/isoduration"
 	"github.com/gostdlib/base/retry/exponential"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/data/azcosmos"
@@ -265,7 +267,7 @@ func checkToEntry(iCtx *itemsContext, c *workflow.Checks) (checksEntry, error) {
 		Key:          c.Key,
 		PlanID:       iCtx.planID,
 		Actions:      actions,
-		Delay:        c.Delay,
+		Delay:        isoduration.Duration(c.Delay),
 		StateStatus:  c.State.Get().Status,
 		StateStart:   c.State.Get().Start,
 		StateEnd:     c.State.Get().End,
@@ -326,8 +328,8 @@ func blockToEntry(iCtx *itemsContext, pos int, b *workflow.Block) (blocksEntry, 
 		Name:              b.Name,
 		Descr:             b.Descr,
 		Pos:               pos,
-		EntranceDelay:     b.EntranceDelay,
-		ExitDelay:         b.ExitDelay,
+		EntranceDelay:     isoduration.Duration(b.EntranceDelay),
+		ExitDelay:         isoduration.Duration(b.ExitDelay),
 		BypassIfBypassed:  b.BypassIfBypassed,
 		Sequences:         sequences,
 		Concurrency:       b.Concurrency,
@@ -434,7 +436,7 @@ func actionToEntry(iCtx *itemsContext, pos int, a *workflow.Action) (actionsEntr
 		return actionsEntry{}, fmt.Errorf("actionToEntry: action cannot be nil")
 	}
 
-	req, err := json.Marshal(a.Req)
+	req, err := json.Marshal(a.Req, pluginjson.LegacyFormatTags())
 	if err != nil {
 		return actionsEntry{}, fmt.Errorf("json.Marshal(req): %w", err)
 	}
@@ -453,7 +455,7 @@ func actionToEntry(iCtx *itemsContext, pos int, a *workflow.Action) (actionsEntr
 		Descr:        a.Descr,
 		Pos:          pos,
 		Plugin:       a.Plugin,
-		Timeout:      a.Timeout,
+		Timeout:      isoduration.Duration(a.Timeout),
 		Retries:      a.Retries,
 		Req:          req,
 		Attempts:     attempts,

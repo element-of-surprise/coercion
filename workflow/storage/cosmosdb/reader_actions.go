@@ -3,10 +3,12 @@ package cosmosdb
 import (
 	"fmt"
 	"reflect"
+	"time"
 
 	"github.com/gostdlib/base/context"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/data/azcosmos"
+	"github.com/element-of-surprise/coercion/internal/pluginjson"
 	"github.com/element-of-surprise/coercion/workflow"
 	"github.com/element-of-surprise/coercion/workflow/errors"
 	"github.com/google/uuid"
@@ -100,7 +102,7 @@ func (r reader) docToAction(ctx context.Context, response []byte) (*workflow.Act
 		Name:    resp.Name,
 		Descr:   resp.Descr,
 		Plugin:  resp.Plugin,
-		Timeout: resp.Timeout,
+		Timeout: time.Duration(resp.Timeout),
 		Retries: resp.Retries,
 	}
 	a.State.Set(workflow.State{
@@ -121,11 +123,11 @@ func (r reader) docToAction(ctx context.Context, response []byte) (*workflow.Act
 		req := plug.Request()
 		if req != nil {
 			if reflect.TypeOf(req).Kind() != reflect.Pointer {
-				if err := unmarshalDoc(b, &req); err != nil {
+				if err := unmarshalDoc(b, &req, pluginjson.LegacyFormatTags()); err != nil {
 					return nil, fmt.Errorf("couldn't unmarshal request: %w", err)
 				}
 			} else {
-				if err := unmarshalDoc(b, req); err != nil {
+				if err := unmarshalDoc(b, req, pluginjson.LegacyFormatTags()); err != nil {
 					return nil, fmt.Errorf("couldn't unmarshal request: %w", err)
 				}
 			}

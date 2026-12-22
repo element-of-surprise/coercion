@@ -10,6 +10,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/element-of-surprise/coercion/internal/pluginjson"
 	"github.com/element-of-surprise/coercion/workflow"
 
 	"github.com/go-json-experiment/json"
@@ -244,7 +245,7 @@ func jsonMarshal(v any) template.HTML {
 		return ""
 	}
 
-	b, err := json.Marshal(v)
+	b, err := json.Marshal(v, pluginjson.LegacyFormatTags())
 	if err != nil {
 		return template.HTML(fmt.Sprintf("error marshalling JSON: %v", err))
 	}
