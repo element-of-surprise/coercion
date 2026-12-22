@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/gostdlib/base/concurrency/background"
 	"github.com/gostdlib/base/retry/exponential"
 	"github.com/gostdlib/base/values/chans"
 
@@ -48,12 +49,12 @@ func restartBy(lastUpdate time.Time, maxAge time.Duration, now time.Time) time.T
 // that ctx ending does not cancel, as the runs themselves do: ctx is New's, and New's caller may bound initialization
 // with a deadline that must not end the retries of a Plan left Running in storage.
 func (e *Plans) retryResume(ctx context.Context, id uuid.UUID, restartAt time.Time) {
-	ctx = context.WithoutCancel(ctx)
 	task := func(ctx context.Context) error {
 		return e.resumeOrExit(ctx, id, restartAt)
 	}
-	if err := context.Tasks(ctx).Run(ctx, "resumeRecovered", task, e.retryBoff); err != nil {
-		// ctx cannot end, so Run only refuses the task when the Tasks are closed: the process is shutting down.
+	instance := fmt.Sprintf("%p/%s", e, id)
+	if _, err := context.Tasks(ctx).Daemon(ctx, "resumeRecovered", task,
+		background.WithInstance(instance), background.WithBackoff(e.retryBoff)); err != nil {
 		context.Log(ctx).Error("coercion: could not retry resuming a recovered plan", "id", id, "error", err)
 	}
 }
