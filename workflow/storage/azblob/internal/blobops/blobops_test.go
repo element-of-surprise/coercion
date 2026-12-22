@@ -7,8 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
 	"github.com/gostdlib/base/concurrency/sync"
 	"github.com/gostdlib/base/context"
 	"github.com/kylelemons/godebug/pretty"
@@ -82,6 +84,74 @@ var (
 	respNotFound = fakeResp{status: http.StatusNotFound, code: bloberror.BlobNotFound}
 	respStall    = fakeResp{stall: true}
 )
+
+type transportFunc func(*http.Request) (*http.Response, error)
+
+func (f transportFunc) Do(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestUploadBlobIfUnchanged(t *testing.T) {
+	t.Parallel()
+
+	const version azcore.ETag = `"old"`
+	for _, test := range []struct {
+		name    string
+		size    int
+		etag    azcore.ETag
+		commit  string
+		wantErr bool
+	}{
+		{name: "Success: create an absent blob", size: 1},
+		{name: "Error: create only when absent", size: 1, wantErr: true},
+		{name: "Error: replace only the requested version", size: 1, etag: version, wantErr: true},
+		{name: "Error: multipart commit checks the requested version", size: blockblob.MaxUploadBlobBytes + 1, etag: version, commit: "blocklist", wantErr: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			opts := ClientOptions()
+			// Inspect the SDK requests without reading or transferring the large test payload.
+			opts.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
+				resp := &http.Response{Request: r, Header: make(http.Header), Body: http.NoBody}
+				comp := r.URL.Query().Get("comp")
+				if comp == "block" {
+					resp.StatusCode = http.StatusCreated
+					return resp, nil
+				}
+				if comp != test.commit {
+					t.Errorf("commit operation: got %q, want %q", comp, test.commit)
+				}
+				// The SDK writes metadata keys directly into the map; a real HTTP server canonicalizes them.
+				headers := make(http.Header)
+				for k, v := range r.Header {
+					headers[http.CanonicalHeaderKey(k)] = v
+				}
+				match, none := headers.Get("If-Match"), headers.Get("If-None-Match")
+				if match != string(test.etag) || (test.etag == "" && none != "*") || (test.etag != "" && none != "") {
+					t.Errorf("wrong conditions for ETag %q: If-Match %q, If-None-Match %q", test.etag, match, none)
+				}
+				if got := headers.Get("x-ms-meta-state"); got != "running" {
+					t.Errorf("commit metadata: got %q, want running", got)
+				}
+				resp.StatusCode = http.StatusCreated
+				if test.wantErr {
+					resp.StatusCode = http.StatusPreconditionFailed
+					resp.Header.Set("x-ms-error-code", string(bloberror.ConditionNotMet))
+				}
+				return resp, nil
+			})
+			client, err := azblob.NewClientWithNoCredential("https://account.invalid", opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := Real{Client: client}
+			b := Blob{Metadata: map[string]*string{"state": toPtr("running")}, Data: make([]byte, test.size), ETag: test.etag}
+			err = r.UploadBlobIfUnchanged(t.Context(), "container", "entry", b)
+			// uploadPlanEntry reconciles a failed precondition but propagates other failures.
+			if (err != nil) != test.wantErr || test.wantErr && !bloberror.HasCode(err, bloberror.ConditionNotMet) {
+				t.Errorf("TestUploadBlobIfUnchanged(%s): got %v, want precondition failure == %v", test.name, err, test.wantErr)
+			}
+		})
+	}
+}
 
 func TestGetBlob(t *testing.T) {
 	t.Parallel()

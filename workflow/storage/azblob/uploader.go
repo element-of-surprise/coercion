@@ -1,9 +1,13 @@
 package azblob
 
 import (
+	"bytes"
 	"fmt"
 	"maps"
+	"strings"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/go-json-experiment/json"
 	"github.com/google/uuid"
 	"github.com/gostdlib/base/concurrency/worker"
@@ -53,6 +57,19 @@ func (u *uploader) uploadPlan(ctx context.Context, p *workflow.Plan, uploadPlanT
 		}
 	}
 
+	var previous azcore.ETag
+	if uploadPlanType != uptCreate {
+		var err error
+		previous, err = u.entryVersion(ctx, containerName, p)
+		if err != nil {
+			return err
+		}
+		if previous == "" && p.State.Get().Status == workflow.NotStarted {
+			// A NotStarted update that creates the entry also owns cleanup if initialization fails.
+			uploadPlanType = uptCreate
+		}
+	}
+
 	md, err := planToMetadata(ctx, p)
 	if err != nil {
 		return errors.E(ctx, errors.CatInternal, errors.TypeStoragePut, fmt.Errorf("failed to convert plan to metadata: %w", err))
@@ -69,16 +86,17 @@ func (u *uploader) uploadPlan(ctx context.Context, p *workflow.Plan, uploadPlanT
 	// if the object upload fails on an update or completion the stale object is left in place and readers rebuild the
 	// plan from the entry (see fetchPlanFromContainer). Only a failed create removes the entry, because a create that
 	// never wrote its object is not a plan yet.
-	if err := u.uploadPlanEntry(ctx, p, md); err != nil {
+	if err := u.uploadPlanEntry(ctx, p, md, previous); err != nil {
 		return err
 	}
 
-	// Only upload sub-objects if plan is not started. This is called at the start of plan execution
-	// and the end, so we only need to upload sub-objects once. At the end of execution we only need to update the
-	// plan object.
-	if uploadPlanType == uptCreate {
+	// Once execution starts, sub-objects have their own updates.
+	if uploadPlanType == uptCreate || p.State.Get().Status == workflow.NotStarted {
 		if err := u.uploadSubObjects(ctx, containerName, p); err != nil {
-			return u.failCreate(ctx, containerName, p.ID, err)
+			if uploadPlanType == uptCreate {
+				return u.failCreate(ctx, containerName, p.ID, err)
+			}
+			return errors.E(ctx, errors.CatInternal, errors.TypeStoragePut, err)
 		}
 	}
 
@@ -87,6 +105,56 @@ func (u *uploader) uploadPlan(ctx context.Context, p *workflow.Plan, uploadPlanT
 	}
 
 	return nil
+}
+
+// entryVersion returns the ETag of plan p's stored entry. It fences the upload against any write committed after the
+// entry was read, including a timed-out PUT that the service applies later, so neither write replaces the other. A
+// missing entry returns an empty ETag for a create-only upload.
+//
+// A final Plan is never reopened. p may have been read before another write finished it, such as a Start that read a
+// NotStarted Plan before a pre-start cancellation's write landed. If p is NotStarted or Running and the entry is
+// Completed, Failed, Stopped or Cancelled, nothing is written and a permanent error is returned. The entry's state
+// metadata decides, as readers take the Plan's state from it. If p is not final and that metadata does not decode,
+// the entry may be final, so it is a TypeStorageInconsistent error. A final p is fenced by the ETag alone, so a retried
+// final write, such as one whose object upload failed, can complete.
+func (u *uploader) entryVersion(ctx context.Context, containerName string, p *workflow.Plan) (azcore.ETag, error) {
+	b, err := u.client.GetBlobVersion(ctx, containerName, planEntryBlobName(p.ID))
+	if err != nil {
+		if blobops.IsNotFound(err) {
+			return "", nil
+		}
+		return "", errors.E(ctx, errors.CatInternal, errors.TypeStorageGet, fmt.Errorf("failed to read planEntry blob(%s) before update: %w", p.ID, err))
+	}
+	if b.ETag == "" || b.ETag == azcore.ETagAny {
+		return "", errors.E(ctx, errors.CatInternal, errors.TypeStorageGet, fmt.Errorf("planEntry blob(%s) returned no specific ETag for update", p.ID))
+	}
+
+	status := p.State.Get().Status
+	if isFinal(status) {
+		return b.ETag, nil
+	}
+	pm, err := mapToPlanMeta(b.Metadata)
+	if err != nil {
+		return "", errUndecodable(ctx, fmt.Sprintf("plan(%s) entry blob state could not be decoded before a %v update, and may be final", p.ID, status), err)
+	}
+	if stored := pm.State.Status; isFinal(stored) {
+		return "", errors.E(
+			ctx,
+			errors.CatInternal,
+			errors.TypeStorageUpdate,
+			fmt.Errorf("plan(%s) is %v in storage and cannot be stored as %v: %w", p.ID, stored, status, errors.ErrPermanent),
+		)
+	}
+	return b.ETag, nil
+}
+
+// isFinal reports whether a Plan with status s has finished.
+func isFinal(s workflow.Status) bool {
+	switch s {
+	case workflow.Completed, workflow.Failed, workflow.Stopped, workflow.Cancelled:
+		return true
+	}
+	return false
 }
 
 // failCreate cleans up after a create failed with err by deleting its planEntry, and returns err as a storage put
@@ -109,7 +177,7 @@ func deleteEntry(ctx context.Context, client blobops.Ops, containerName string, 
 }
 
 // uploadPlanEntry uploads the planEntry blob for a plan (used for lightweight updates).
-func (u *uploader) uploadPlanEntry(ctx context.Context, p *workflow.Plan, md map[string]*string) error {
+func (u *uploader) uploadPlanEntry(ctx context.Context, p *workflow.Plan, md map[string]*string, previous azcore.ETag) error {
 	containerName := containerForPlan(u.prefix, p.ID)
 
 	if err := u.client.EnsureContainer(ctx, containerName); err != nil {
@@ -129,10 +197,37 @@ func (u *uploader) uploadPlanEntry(ctx context.Context, p *workflow.Plan, md map
 	entryBlobName := planEntryBlobName(p.ID)
 	md = maps.Clone(md)
 	md[mdPlanType] = toPtr(ptEntry)
-	if err := u.client.UploadBlob(ctx, containerName, entryBlobName, md, planEntryData); err != nil {
+	err = u.client.UploadBlobIfUnchanged(ctx, containerName, entryBlobName, blobops.Blob{Metadata: md, Data: planEntryData, ETag: previous})
+	// The SDK can retry a successful PUT whose response was lost. Its original condition then fails:
+	// acknowledge the exact entry already stored, but never refresh the ETag and replay a stale PUT.
+	if bloberror.HasCode(err, bloberror.ConditionNotMet, bloberror.BlobAlreadyExists) {
+		stored, readErr := u.client.GetBlobVersion(ctx, containerName, entryBlobName)
+		switch {
+		case readErr != nil:
+			err = fmt.Errorf("%w; checking the stored planEntry: %w", err, readErr)
+		case matchesEntry(stored, planEntryData, md):
+			return nil
+		}
+	}
+	if err != nil {
 		return errors.E(ctx, errors.CatInternal, errors.TypeStoragePut, fmt.Errorf("failed to upload planEntry blob: %w", err))
 	}
 	return nil
+}
+
+// matchesEntry compares the whole entry, including the metadata that decides whether the plan is recoverable.
+// Azure can change the case of metadata keys; the uploader's keys are lowercase.
+func matchesEntry(stored blobops.Blob, data []byte, md map[string]*string) bool {
+	if !bytes.Equal(stored.Data, data) || len(stored.Metadata) != len(md) {
+		return false
+	}
+	for k, v := range stored.Metadata {
+		want := md[strings.ToLower(k)]
+		if v == nil || want == nil || *v != *want {
+			return false
+		}
+	}
+	return true
 }
 
 // uploadPlanObject uploads the full plan object blob for a plan. If the upload fails during a create, the planEntry is

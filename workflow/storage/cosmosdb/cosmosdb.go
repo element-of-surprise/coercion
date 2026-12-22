@@ -180,7 +180,7 @@ func New(ctx context.Context, swarm, endpoint, db, container string, cred azcore
 		client: r.contClient,
 		reader: r.reader,
 	}
-	r.updater = newUpdater(mu, r.contClient, &r.itemOpts)
+	r.updater = newUpdater(mu, swarm, r.contClient, &r.itemOpts)
 	r.deleter = deleter{
 		mu:     mu,
 		client: r.contClient,

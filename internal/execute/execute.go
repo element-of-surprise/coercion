@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/element-of-surprise/coercion/internal/execute/sm"
+	"github.com/element-of-surprise/coercion/internal/execute/sm/actions"
 	"github.com/element-of-surprise/coercion/plugins/registry"
 	"github.com/element-of-surprise/coercion/workflow"
 	"github.com/element-of-surprise/coercion/workflow/context"
@@ -81,8 +82,7 @@ type Option func(*Plans) error
 
 // WithMaxLastUpdate sets the maximum amount of time that can pass between updates to a Plan. If a Plan has not been
 // updated in this amount of time, it is considered stale and cannot be recovered or resumed: startup recovery and
-// Resume (and so Wait) mark it Failed with FRExceedRecovery instead of running it. If this is not set, the default is
-// 30 minutes.
+// Resume (and so Wait) mark it Failed with FRExceedRecovery instead of running it. The default is 30 minutes.
 func WithMaxLastUpdate(d time.Duration) Option {
 	return func(p *Plans) error {
 		p.maxLastUpdate = d
@@ -100,7 +100,7 @@ func WithMaxSubmit(d time.Duration) Option {
 	}
 }
 
-// WithNoRecovery disables recovery of Plans that are in a Running state, both at startup and by Wait.
+// WithNoRecovery disables recovery of Running plans at startup and by Wait.
 func WithNoRecovery() Option {
 	return func(p *Plans) error {
 		p.recovery = false
@@ -180,7 +180,8 @@ func (e *Plans) initPlugins(ctx context.Context) error {
 }
 
 // Start starts a previously Submitted Plan by its ID. Cancelling the Context will not Stop execution.
-// Please use Stop to stop execution of a Plan. If the plan has already been started, this will return nil.
+// Use Cancel to request cancellation. If the plan has already been started, or has a final state (such as
+// Cancelled, from a Cancel before it started), this will return nil and run nothing.
 func (e *Plans) Start(ctx context.Context, id uuid.UUID) error {
 	runCtx, c, won, err := e.claimDecided(ctx, id)
 	if err != nil || !won {
@@ -306,13 +307,13 @@ func (e *Plans) runPlan(ctx context.Context, plan *workflow.Plan, started *sm.St
 }
 
 // claimRun takes the single-run claim for plan id, fencing out duplicate runs. On success it returns the run context,
-// the claim (whose release MUST be called exactly once when the run finishes; launch defers it) and won == true. On
+// the claim (which its owner must finish exactly once) and won == true. On
 // failure a claim for id is already in flight: runCtx is nil, c is that in-flight claim and won == false. The run
-// context is derived from ctx but not cancelled by it; only release (via Stop, later) cancels the run. It carries the
+// context is derived from ctx but not cancelled by it; it ends with the claim. It carries the
 // default pool, not ctx's: a run lasts as long as its Plan, and its sequences and groups submit to the run context's
 // pool, so a Limited pool the caller attached would share its slots with the run and could starve it.
 func (e *Plans) claimRun(ctx context.Context, id uuid.UUID) (runCtx context.Context, c *claim, won bool) {
-	runCtx = context.WithoutCancel(ctx)
+	runCtx = actions.WithoutInterrupt(context.WithoutCancel(ctx))
 	runCtx = context.SetPool(runCtx, context.Pool(runCtx).Default())
 	runCtx, cancel := context.WithCancel(runCtx)
 	c, won = e.running.claim(id, cancel)
@@ -352,7 +353,7 @@ func (e *Plans) claimDecided(ctx context.Context, id uuid.UUID) (runCtx context.
 }
 
 // launch submits the statemachine run for plan on a goroutine and returns immediately. runCtx and c must come from a
-// winning claimRun; the goroutine calls c.release exactly once on completion. The run is submitted on runCtx, not ctx,
+// winning claimRun; the goroutine publishes its result and releases the claim on completion. It runs on runCtx, not ctx,
 // so a caller whose context ends does not stop the run from being scheduled, and the run itself uses only runCtx,
 // which carries ctx's values but outlives it. If the pool refuses the work, the claim is released, started (if any)
 // gets the error and an error is returned, so nothing waits on a run that never started. If the run ends before
@@ -363,10 +364,7 @@ func (e *Plans) launch(ctx, runCtx context.Context, c *claim, plan *workflow.Pla
 	ok := context.Pool(runCtx).Default().Submit(
 		runCtx,
 		func() {
-			defer c.release()
-			// Runs before the release above, which wakes the Waits on this run. A shared read that started before the
-			// run wrote its final state must not be joined by them, so they start a fresh one.
-			defer e.waitReads.Forget(runCtx, plan.ID)
+			c.launched(started)
 
 			next := e.states.Start
 			if started != nil {
@@ -378,13 +376,12 @@ func (e *Plans) launch(ctx, runCtx context.Context, c *claim, plan *workflow.Pla
 				Data: sm.Data{
 					Plan:            plan,
 					RecoveryStarted: started,
+					Cancellation:    c.cancellation,
 				},
 				Next: next,
 			}
 
-			// NOTE: We are not handling the error here, as we are not returning it to the caller
-			// and doesn't actually matter. All errors are encapsulated in the Plan's state.
-			_, err := e.runner(plan.Name, req)
+			req, err := e.runner(plan.Name, req)
 			if err != nil {
 				context.Log(runCtx).Error("plan execution failed", "id", plan.ID, "error", err)
 			}
@@ -396,6 +393,16 @@ func (e *Plans) launch(ctx, runCtx context.Context, c *claim, plan *workflow.Pla
 				}
 				started.Report(errors.E(runCtx, errors.CatInternal, errors.TypeBug, msg))
 			}
+			// A persisted Failed Plan is a workflow outcome, not a failure of Cancel. A run that returned without
+			// confirming its final write cannot give Cancel a successful result.
+			switch {
+			case req.Data.TerminalStored:
+				err = nil
+			case err == nil:
+				err = errors.E(runCtx, errors.CatInternal, errors.TypeBug, fmt.Errorf("run for plan(%s) ended without storing a terminal state", plan.ID))
+			}
+			e.waitReads.Forget(runCtx, plan.ID)
+			c.complete(err)
 		},
 	)
 	if !ok {
@@ -408,9 +415,6 @@ func (e *Plans) launch(ctx, runCtx context.Context, c *claim, plan *workflow.Pla
 		}
 		return err
 	}
-	// The claim is now a run; callers waiting on it can stop waiting. This is bound to c, so if the run has already
-	// ended and a later claim holds the id, that claim is untouched.
-	c.launched(started)
 	return nil
 }
 
@@ -484,7 +488,8 @@ func (e *Plans) now() time.Time {
 // that ended without recording a final state is not reported as finished. If storage records the Plan as Running, Wait
 // takes it over with Resume and waits on that run; like startup recovery, this assumes this process is the only one
 // executing Plans from this storage. Wait returns:
-//   - the Plan and nil if the Plan has finished.
+//   - the Plan and nil if the Plan has finished: Completed, Failed, Stopped or Cancelled. A Plan Cancel stored as
+//     Cancelled before it started is finished.
 //   - a permanent error (errors.ErrPermanent) if the Plan does not exist or has not been started, or if it is Running
 //     with no run here and WithNoRecovery disabled recovery.
 //   - the error from Resume if the Plan could not be resumed.
@@ -536,9 +541,15 @@ func (e *Plans) unowned(ctx context.Context, id uuid.UUID) error {
 		return err
 	}
 	if plan.GetState().Status == workflow.Running {
-		return errors.E(ctx, errors.CatUser, errors.TypeParameter, fmt.Errorf("plan(%s) is Running in storage but recovery is disabled: %w", id, errors.ErrPermanent))
+		return errRecoveryDisabled(ctx, id)
 	}
 	return nil
+}
+
+// errRecoveryDisabled is the permanent error for a Plan that storage records as Running with no run for it here, when
+// WithNoRecovery disabled recovery. Wait and Cancel return it.
+func errRecoveryDisabled(ctx context.Context, id uuid.UUID) error {
+	return errors.E(ctx, errors.CatUser, errors.TypeParameter, fmt.Errorf("plan(%s) is Running in storage but recovery is disabled: %w", id, errors.ErrPermanent), errors.WithCallNum(3))
 }
 
 // storedOutcome reads what storage says about a Plan that has no run in flight in this process. A Plan that has not

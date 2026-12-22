@@ -29,6 +29,10 @@ func init() {
 	uuid.EnableRandPool()
 }
 
+// ErrNoLocalRun is wrapped by Cancel when storage says Running but this Workstream has no run to signal.
+// Retry once recovery owns the plan. WithNoRecovery returns a permanent recovery-disabled error instead.
+var ErrNoLocalRun = errors.NoLocalRun
+
 // Result is a generic result returned in a stream of results.
 type Result[T any] struct {
 	// Data is the data to be returned.
@@ -71,8 +75,8 @@ func WithMaxSubmit(d time.Duration) Option {
 	}
 }
 
-// WithNoRecovery disables the recovery of plans, both at startup and by Wait. This does not prevent future turnups
-// without this flag from recovering plans. This is useful for testing and debugging.
+// WithNoRecovery disables recovery at startup and by Wait. It does not prevent cancelling a locally running
+// plan or recovering a plan in a future Workstream without this option.
 func WithNoRecovery() Option {
 	return func(w *Workstream) error {
 		w.execOptions = append(w.execOptions, execute.WithNoRecovery())
@@ -177,9 +181,29 @@ func (w *Workstream) populateRegistry(ctx context.Context, plan *workflow.Plan) 
 	return nil
 }
 
-// Start begins execution of a plan with the given id. The plan must have been submitted to the workstream.
+// Start begins execution of a plan with the given id. The plan must have been submitted to the workstream. A plan that
+// has already started or has a final state, such as one Cancel stored as Cancelled before it started, is left as it is
+// and Start returns nil.
 func (w *Workstream) Start(ctx context.Context, id uuid.UUID) error {
 	return w.exec.Start(ctx, id)
+}
+
+// Cancel stops admission of new sequences and blocks and waits for the plan to reach a terminal state in storage.
+// Sequences already admitted finish their remaining actions and retries, and applicable cleanup runs. A nil error
+// means the plan is terminal, not necessarily Cancelled: a genuine failure can make it Failed and a fully executed
+// last block can still complete normally. Use Wait to read the outcome. An already-terminal plan keeps its outcome.
+// A submitted plan that has not started is stored as Cancelled without running anything, including cleanup.
+//
+// Concurrent callers share the run's completion. Ending ctx stops only that caller's wait; it does not undo an
+// accepted request. The request itself is not persisted. If the service restarts before the plan finishes, normal
+// recovery may start more work; call Cancel again. Do not synchronously wait for a plan's cancellation from a
+// plugin whose completion that same plan must await.
+//
+// Cancel never starts recovery. A stored Running plan with no local run returns an error wrapping ErrNoLocalRun,
+// or the permanent recovery-disabled error with WithNoRecovery. Unknown IDs return a not-found error. A timeout or
+// storage error does not confirm the final write; retrying with the same ID is safe.
+func (w *Workstream) Cancel(ctx context.Context, id uuid.UUID) error {
+	return w.exec.Cancel(ctx, id)
 }
 
 // Plan returns the plan with the given id. If the plan does not exist, an error is returned.
@@ -187,14 +211,15 @@ func (w *Workstream) Plan(ctx context.Context, id uuid.UUID) (*workflow.Plan, er
 	return w.store.Read(ctx, id)
 }
 
-// Wait waits for the plan with the given id to complete and returns the Plan's final state. If the plan does not
-// exist, an error is returned. If the context is canceled, the error wraps the context's cause (errors.Is(err,
-// context.Canceled) holds). If storage records the Plan as Running but no run for it is in flight in this Workstream,
-// Wait resumes it from where it left off, as startup recovery does, and waits for it; like startup recovery, this
-// assumes this is the only Workstream executing Plans from this storage. A Plan not updated within the
-// WithMaxLastUpdate limit is marked Failed instead of resumed and returned. With WithNoRecovery, Wait does not resume
-// the Plan and returns a permanent error instead. Errors that retrying cannot fix wrap errors.ErrPermanent, as do
-// storage errors after the store has already run out of retries.
+// Wait waits for the plan with the given id to complete and returns the Plan's final state, which is Completed,
+// Failed, Stopped or Cancelled. A cancelled plan is returned like any other finished plan, not as an error. If the plan
+// does not exist, or was submitted but not started, an error is returned. If the context is canceled, the error wraps
+// the context's cause (errors.Is(err, context.Canceled) holds). If storage records the Plan as Running but no run for
+// it is in flight in this Workstream, Wait resumes it from where it left off, as startup recovery does, and waits for
+// it; like startup recovery, this assumes this is the only Workstream executing Plans from this storage. A Plan not
+// updated within the WithMaxLastUpdate limit is marked Failed instead of resumed and returned. With WithNoRecovery,
+// Wait does not resume the Plan and returns a permanent error instead. Errors that
+// retrying cannot fix wrap errors.ErrPermanent, as do storage errors after the store has already run out of retries.
 func (w *Workstream) Wait(ctx context.Context, id uuid.UUID) (*workflow.Plan, error) {
 	return w.exec.Wait(ctx, id)
 }
@@ -203,7 +228,10 @@ func (w *Workstream) Wait(ctx context.Context, id uuid.UUID) (*workflow.Plan, er
 const DefaultStatusInterval = 10 * time.Second
 
 // Status returns an iterator that will receive updates on the status of the plan with the given id. The interval
-// is the time between updates. Iteration will terminate when the plan is complete or an error occurs.
+// is the time between updates. Iteration terminates after the first Result whose Plan is not Running, or when an error
+// occurs. A Plan that is not Running has a final status (Completed, Failed, Stopped or Cancelled) or is NotStarted
+// (Submit stored it but Start has not run it yet), so a Plan read before it starts ends iteration too. A Plan stays
+// Running while cancellation drains admitted work and runs cleanup.
 // If the Context is canceled, this will stop iteration. It is not necessary to cancel the iterator, but it will
 // be running in the background until the interval expires. Regardless of the final status of the Plan,
 // the last Result will have Err set to nil. An interval that is not positive uses DefaultStatusInterval.

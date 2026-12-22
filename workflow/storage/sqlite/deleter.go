@@ -9,7 +9,7 @@ import (
 
 	"github.com/element-of-surprise/coercion/workflow/errors"
 	"github.com/google/uuid"
-	"zombiezen.com/go/sqlite/sqlitex"
+	"github.com/gostdlib/db/sqlite/sqlitex"
 )
 
 type deleter struct {
@@ -43,8 +43,13 @@ func (d deleter) delete(ctx context.Context, id uuid.UUID) (err error) {
 		return errors.E(ctx, errors.CatInternal, errors.TypeStorageDelete, fmt.Errorf("couldn't delete plan(%s): %w", id, err))
 	}
 	deleted := conn.Changes()
-	for _, q := range deleteByPlanID {
-		if err := sqlitex.Execute(conn, q, &sqlitex.ExecOptions{Named: map[string]any{"$plan_id": id.String()}}); err != nil {
+	opts := &sqlitex.ExecOptions{Named: map[string]any{"$plan_id": id.String()}}
+	for _, table := range planChildTables {
+		q, _, err := deleteByPlanID(sqlitex.NewBuilder(), table).Build()
+		if err != nil {
+			return errors.E(ctx, errors.CatInternal, errors.TypeStorageDelete, fmt.Errorf("couldn't build delete query for %s: %w", table, err))
+		}
+		if err := sqlitex.Execute(conn, q, opts); err != nil {
 			return errors.E(ctx, errors.CatInternal, errors.TypeStorageDelete, fmt.Errorf("couldn't delete plan(%s): %w", id, err))
 		}
 		deleted += conn.Changes()

@@ -13,12 +13,14 @@ import (
 	"github.com/kylelemons/godebug/pretty"
 )
 
-// updatePlanStore is a storage.Vault that records the order of writes. UpdatePlan returns err.
+// updatePlanStore is a storage.Vault that records the order of writes. UpdatePlan returns err, and UpdateChanges
+// returns changesErr without writing anything if it is set.
 type updatePlanStore struct {
 	storage.Vault
 
-	err    error
-	writes *[]string
+	err        error
+	changesErr error
+	writes     *[]string
 }
 
 func (u updatePlanStore) record(w string) {
@@ -45,6 +47,9 @@ func (u updatePlanStore) UpdateAction(ctx context.Context, a *workflow.Action) e
 // UpdateChanges writes the changed objects one at a time through the other Update methods, so the writes are recorded
 // in the order a Vault that cannot group writes makes them.
 func (u updatePlanStore) UpdateChanges(ctx context.Context, plan *workflow.Plan, before changes.Snapshot) error {
+	if u.changesErr != nil {
+		return u.changesErr
+	}
 	return storage.WriteChanges(ctx, u, plan, before)
 }
 
@@ -71,11 +76,102 @@ func TestWriteEverything(t *testing.T) {
 	plan := interruptedBypassPlan()
 	var writes []string
 	s := &States{store: updatePlanStore{writes: &writes}}
-	s.writeEverything(t.Context(), plan)
+	if err := s.writeEverything(t.Context(), plan); err != nil {
+		t.Fatalf("TestWriteEverything: got err == %v, want err == nil", err)
+	}
 
 	want := []string{"action:Running", "checks:Running", "plan:Running"}
 	if diff := pretty.Compare(want, writes); diff != "" {
 		t.Errorf("TestWriteEverything: writes -want +got:\n%s", diff)
+	}
+}
+
+// TestEndTerminalStored shows that End reports the Plan's terminal state stored only once its objects and then the Plan
+// are written, and that a failed write is returned, with any error of the run, rather than ending the process.
+func TestEndTerminalStored(t *testing.T) {
+	t.Parallel()
+
+	errChanges := errors.New("objects not stored")
+	errPlan := errors.New("plan not stored")
+	errRun := errors.New("run failed")
+
+	tests := []struct {
+		name       string
+		changesErr error
+		planErr    error
+		// handedErr is an error from an earlier state that End is handed.
+		handedErr error
+
+		wantWrites []string
+		wantStored bool
+		// wantIs are the errors the returned error must hold. None means it must be nil.
+		wantIs []error
+	}{
+		{
+			name:       "Success: the objects and then the Plan are stored",
+			wantWrites: []string{"action:Completed", "checks:Completed", "plan:Completed"},
+			wantStored: true,
+		},
+		{
+			name:       "Error: the run's error is returned though its final state is stored",
+			handedErr:  errRun,
+			wantWrites: []string{"action:Completed", "checks:Completed", "plan:Completed"},
+			wantStored: true,
+			wantIs:     []error{errRun},
+		},
+		{
+			name:       "Error: the Plan write fails",
+			planErr:    errPlan,
+			wantWrites: []string{"action:Completed", "checks:Completed", "plan:Completed"},
+			wantIs:     []error{errPlan},
+		},
+		{
+			name:       "Error: the objects' write fails and the Plan is not written over them",
+			changesErr: errChanges,
+			wantIs:     []error{errChanges},
+		},
+		{
+			name:       "Error: a failed write is returned with the run's error",
+			planErr:    errPlan,
+			handedErr:  errRun,
+			wantWrites: []string{"action:Completed", "checks:Completed", "plan:Completed"},
+			wantIs:     []error{errPlan, errRun},
+		},
+	}
+
+	for _, test := range tests {
+		plan := runningPlan()
+		plan.PreChecks = recoveryChecks(workflow.Completed, settlementAction("pre", workflow.Completed, time.Now()))
+		var writes []string
+		s := &States{store: updatePlanStore{err: test.planErr, changesErr: test.changesErr, writes: &writes}}
+
+		req := statemachine.Request[Data]{Ctx: t.Context(), Data: Data{Plan: plan, err: test.handedErr}, Next: s.End}
+		req, err := statemachine.Run("end", req)
+
+		if diff := pretty.Compare(test.wantWrites, writes); diff != "" {
+			t.Errorf("TestEndTerminalStored(%s): writes -want +got:\n%s", test.name, diff)
+		}
+		if req.Data.TerminalStored != test.wantStored {
+			t.Errorf("TestEndTerminalStored(%s): got TerminalStored == %v, want %v", test.name, req.Data.TerminalStored, test.wantStored)
+		}
+		if len(test.wantIs) == 0 {
+			if err != nil {
+				t.Errorf("TestEndTerminalStored(%s): got err == %v, want err == nil", test.name, err)
+			}
+			continue
+		}
+		for _, want := range test.wantIs {
+			if !errors.Is(err, want) {
+				t.Errorf("TestEndTerminalStored(%s): got err == %v, want it to hold %v", test.name, err, want)
+			}
+		}
+		if test.wantStored {
+			continue
+		}
+		var e errors.Error
+		if !errors.As(err, &e) || e.Type != errors.TypeStorageUpdate {
+			t.Errorf("TestEndTerminalStored(%s): got err == %v, want a TypeStorageUpdate error", test.name, err)
+		}
 	}
 }
 

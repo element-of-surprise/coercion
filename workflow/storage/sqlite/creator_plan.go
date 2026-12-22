@@ -6,14 +6,16 @@ import (
 
 	"github.com/gostdlib/base/context"
 
+	"github.com/element-of-surprise/coercion/internal/pluginjson"
 	"github.com/element-of-surprise/coercion/plugins"
 	"github.com/element-of-surprise/coercion/workflow"
 	"github.com/element-of-surprise/coercion/workflow/errors"
 
 	"github.com/go-json-experiment/json"
 	"github.com/google/uuid"
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
+	"github.com/gostdlib/db/safe"
+	"github.com/gostdlib/db/sqlite"
+	"github.com/gostdlib/db/sqlite/sqlitex"
 )
 
 const insertPlan = `
@@ -50,7 +52,7 @@ func commitPlan(ctx context.Context, conn *sqlite.Conn, p *workflow.Plan, captur
 	defer sqlitex.Transaction(conn)(&err)
 
 	stmt := Stmt{}
-	stmt.Query(insertPlan)
+	stmt.Query(safe.NewSafe(insertPlan))
 	stmt.SetText("$id", p.ID.String())
 	stmt.SetText("$group_id", p.GroupID.String())
 	stmt.SetText("$name", p.Name)
@@ -150,7 +152,7 @@ func commitChecks(ctx context.Context, conn *sqlite.Conn, planID uuid.UUID, chec
 	}
 
 	stmt := Stmt{}
-	stmt.Query(insertChecks)
+	stmt.Query(safe.NewSafe(insertChecks))
 	actions, err := idsToJSON(checks.Actions)
 	if err != nil {
 		return err
@@ -211,7 +213,7 @@ const insertBlock = `
 
 func commitBlock(ctx context.Context, conn *sqlite.Conn, planID uuid.UUID, pos int, block *workflow.Block, capture *CaptureStmts) error {
 	stmt := Stmt{}
-	stmt.Query(insertBlock)
+	stmt.Query(safe.NewSafe(insertBlock))
 
 	for _, c := range [5]*workflow.Checks{block.BypassChecks, block.PreChecks, block.PostChecks, block.ContChecks, block.DeferredChecks} {
 		if err := commitChecks(ctx, conn, planID, c, capture); err != nil {
@@ -296,7 +298,7 @@ const insertSequence = `
 
 func commitSequence(ctx context.Context, conn *sqlite.Conn, planID uuid.UUID, pos int, seq *workflow.Sequence, capture *CaptureStmts) error {
 	stmt := Stmt{}
-	stmt.Query(insertSequence)
+	stmt.Query(safe.NewSafe(insertSequence))
 
 	actions, err := idsToJSON(seq.Actions)
 	if err != nil {
@@ -354,9 +356,9 @@ const insertAction = `
 
 func commitAction(ctx context.Context, conn *sqlite.Conn, planID uuid.UUID, pos int, action *workflow.Action, capture *CaptureStmts) error {
 	stmt := Stmt{}
-	stmt.Query(insertAction)
+	stmt.Query(safe.NewSafe(insertAction))
 
-	req, err := json.Marshal(action.Req)
+	req, err := json.Marshal(action.Req, pluginjson.LegacyFormatTags())
 	if err != nil {
 		return fmt.Errorf("commitAction: %w", err)
 	}

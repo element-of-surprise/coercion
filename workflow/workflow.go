@@ -37,6 +37,10 @@ const (
 	Failed Status = 300 // Failed
 	// Stopped represents an object that has been stopped by a user action.
 	Stopped Status = 400 // Stopped
+	// Cancelled represents an object that finished without running all of its work because its Plan was cancelled.
+	// It is a final status, like Completed, Failed and Stopped, and is not a failure: a cancelled Plan has the
+	// Reason FRUnknown. It is distinct from Stopped.
+	Cancelled Status = 500 // Cancelled
 )
 
 //go:generate stringer -type=FailureReason
@@ -337,7 +341,7 @@ type Checks struct {
 	Key uuid.UUID
 	// Delay is the amount of time to wait before executing the checks. This
 	// is only used by continuous checks. Optional. Defaults to 30 seconds.
-	Delay time.Duration `json:",format:iso8601"`
+	Delay time.Duration
 	// Actions is a list of actions that are executed in parallel. Any error will
 	// cause the workflow to fail. Required.
 	Actions []*Action
@@ -444,9 +448,9 @@ type Block struct {
 	Descr string
 
 	// EntranceDelay is the amount of time to wait before the block starts. This defaults to 0.
-	EntranceDelay time.Duration `json:",format:iso8601"`
+	EntranceDelay time.Duration
 	// ExitDelay is the amount of time to wait after the block has completed. This defaults to 0.
-	ExitDelay time.Duration `json:",format:iso8601"`
+	ExitDelay time.Duration
 
 	// BypassIfBypassed holds the Keys of earlier Blocks in the Plan. If any of them was bypassed, this Block is
 	// bypassed as soon as it is reached, without waiting out its EntranceDelay or running its BypassChecks. A Block
@@ -911,7 +915,7 @@ type Action struct {
 	Plugin string
 	// Timeout is the amount of time to wait for the Action to complete. This defaults to 30 seconds and
 	// must be at least 5 seconds.
-	Timeout time.Duration `json:",format:iso8601"`
+	Timeout time.Duration
 	// Retries is the number of times to retry the Action if it fails. This defaults to 0.
 	Retries int
 	// Req is the request object that is passed to the plugin.

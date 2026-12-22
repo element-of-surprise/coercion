@@ -6,7 +6,7 @@ import (
 
 	"github.com/gostdlib/base/concurrency/sync"
 	"github.com/gostdlib/base/context"
-	"zombiezen.com/go/sqlite/sqlitex"
+	"github.com/gostdlib/db/sqlite/sqlitex"
 )
 
 // closer implements storage.Closer.

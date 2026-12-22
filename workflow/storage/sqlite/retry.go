@@ -3,7 +3,7 @@ package sqlite
 import (
 	"github.com/gostdlib/base/context"
 	"github.com/gostdlib/base/retry/exponential"
-	"zombiezen.com/go/sqlite"
+	"github.com/gostdlib/db/sqlite"
 )
 
 // lockAttempts is how many times a write is tried before a lock conflict is returned to the caller.

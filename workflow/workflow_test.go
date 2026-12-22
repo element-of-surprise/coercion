@@ -1,10 +1,14 @@
 package workflow
 
 import (
+	stdjson "encoding/json/v2"
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/element-of-surprise/coercion/internal/pluginjson"
+	"github.com/go-json-experiment/json"
 	"github.com/gostdlib/base/context"
 
 	"github.com/element-of-surprise/coercion/plugins"
@@ -14,6 +18,102 @@ import (
 
 	"github.com/kylelemons/godebug/pretty"
 )
+
+func TestWorkflowDurationJSON(t *testing.T) {
+	type pluginPayload struct {
+		Wait time.Duration `json:",format:iso8601"`
+	}
+
+	const stored = `{
+		"Name": "stored",
+		"PreChecks": {"Delay": "PT1.5S"},
+		"Blocks": [{
+			"EntranceDelay": "PT1M",
+			"ExitDelay": "PT0S",
+			"Sequences": [{
+				"Actions": [{
+					"Timeout": "PT7S",
+					"Req": {"Wait": "PT2S"},
+					"Attempts": [{"Resp": {"Wait": "PT3S"}}]
+				}]
+			}]
+		}]
+	}`
+
+	var p Plan
+	if err := json.Unmarshal([]byte(stored), &p); err != nil {
+		t.Fatal(err)
+	}
+	var standardPlan Plan
+	if err := stdjson.Unmarshal([]byte(stored), &standardPlan); err != nil {
+		t.Fatal(err)
+	}
+	if standardPlan.PreChecks.Delay != 1500*time.Millisecond ||
+		standardPlan.Blocks[0].EntranceDelay != time.Minute ||
+		standardPlan.Blocks[0].Sequences[0].Actions[0].Timeout != 7*time.Second {
+		t.Fatalf("standard JSON v2 did not decode ISO duration fields: %#v", standardPlan)
+	}
+	action := p.Blocks[0].Sequences[0].Actions[0]
+	if p.PreChecks.Delay != 1500*time.Millisecond ||
+		p.Blocks[0].EntranceDelay != time.Minute ||
+		p.Blocks[0].ExitDelay != 0 ||
+		action.Timeout != 7*time.Second {
+		t.Fatalf("plan durations did not decode correctly: %#v", p)
+	}
+
+	var req pluginPayload
+	if err := json.Unmarshal([]byte(`{"Wait":"PT2S"}`), &req, pluginjson.LegacyFormatTags()); err != nil {
+		t.Fatal(err)
+	}
+	if req.Wait != 2*time.Second {
+		t.Fatalf("plugin request duration = %s, want 2s", req.Wait)
+	}
+	if err := stdjson.Unmarshal([]byte(`{"Wait":"PT2S"}`), &req, pluginjson.LegacyFormatTags()); err != nil {
+		t.Fatal(err)
+	}
+	if req.Wait != 2*time.Second {
+		t.Fatalf("standard JSON v2 plugin request duration = %s, want 2s", req.Wait)
+	}
+
+	pluginAction := Action{Timeout: time.Second, Req: pluginPayload{Wait: 2 * time.Second}}
+	pluginAction.Attempts.Set([]Attempt{{Resp: pluginPayload{Wait: 3 * time.Second}}})
+	data, err := json.Marshal(&pluginAction)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"Timeout":"PT1S"`, `"Wait":"PT2S"`, `"Wait":"PT3S"`} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("encoded action is missing %s: %s", want, data)
+		}
+	}
+	v2Data, err := stdjson.Marshal(&pluginAction)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(v2Data), `"Timeout":"PT1S"`) ||
+		!strings.Contains(string(v2Data), `"Wait":"PT2S"`) ||
+		!strings.Contains(string(v2Data), `"Wait":"PT3S"`) {
+		t.Errorf("standard JSON v2 action did not preserve ISO duration formats: %s", v2Data)
+	}
+
+	data, err = json.Marshal(&p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"Delay":"PT1.5S"`, `"EntranceDelay":"PT1M"`, `"ExitDelay":"PT0S"`, `"Timeout":"PT7S"`} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("stored plan is missing %s: %s", want, data)
+		}
+	}
+
+	block := Block{EntranceDelay: time.Minute, ExitDelay: 3 * time.Minute}
+	if err := json.Unmarshal([]byte(`{"ExitDelay":"PT2S"}`), &block); err != nil {
+		t.Fatal(err)
+	}
+	if block.EntranceDelay != time.Minute || block.ExitDelay != 2*time.Second {
+		t.Fatalf("partial block unmarshal changed untouched duration: %#v", block)
+	}
+}
 
 func TestPlanValidate(t *testing.T) {
 	t.Parallel()

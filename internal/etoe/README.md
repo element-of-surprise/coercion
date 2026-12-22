@@ -14,4 +14,7 @@ go test . -vault=cosmosdb -collection-name="[a collection name]" -db-name="[your
 
 ### Azblob
 
-go test . -vault=azblob -azblob_url=[https://the usl]
+`go test . -count=1 -vault=azblob -azblob_url=https://<account>.blob.core.windows.net/ -blob_prefix=<test-prefix>`
+
+Use a dedicated test prefix: the retention test deletes containers under it. If you also run
+`go test ./previous` concurrently, give that run a different prefix.

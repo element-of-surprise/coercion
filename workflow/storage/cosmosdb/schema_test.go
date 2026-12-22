@@ -1,11 +1,13 @@
 package cosmosdb
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/element-of-surprise/coercion/workflow"
+	"github.com/element-of-surprise/coercion/workflow/utils/isoduration"
 	"github.com/go-json-experiment/json"
 	"github.com/google/uuid"
 )
@@ -55,8 +57,8 @@ func TestMarshalBlocksEntry(t *testing.T) {
 		Name:              "test-block",
 		Descr:             "test block description",
 		Pos:               1,
-		EntranceDelay:     5 * time.Second,
-		ExitDelay:         10 * time.Second,
+		EntranceDelay:     isoduration.Duration(5 * time.Second),
+		ExitDelay:         isoduration.Duration(10 * time.Second),
 		BypassIfBypassed:  []uuid.UUID{mustUUID()},
 		BypassChecks:      mustUUID(),
 		PreChecks:         mustUUID(),
@@ -88,7 +90,7 @@ func TestMarshalChecksEntry(t *testing.T) {
 		Key:          mustUUID(),
 		PlanID:       mustUUID(),
 		Actions:      []uuid.UUID{mustUUID(), mustUUID()},
-		Delay:        30 * time.Second,
+		Delay:        isoduration.Duration(30 * time.Second),
 		StateStatus:  workflow.Running,
 		StateStart:   time.Now(),
 		StateEnd:     time.Now().Add(time.Hour),
@@ -139,7 +141,7 @@ func TestMarshalActionsEntry(t *testing.T) {
 		Descr:        "test action description",
 		Pos:          3,
 		Plugin:       "test-plugin",
-		Timeout:      2 * time.Minute,
+		Timeout:      isoduration.Duration(2 * time.Minute),
 		Retries:      3,
 		Req:          []byte(`{"action": "request"}`),
 		Attempts:     []byte(`[{"attempt": 1}]`),
@@ -153,6 +155,16 @@ func TestMarshalActionsEntry(t *testing.T) {
 	marshalResult, err = json.Marshal(ae)
 	if err != nil {
 		t.Fatalf("Failed to marshal actionsEntry: %v", err)
+	}
+}
+
+func TestDurationEntryPreservesISO8601WireFormat(t *testing.T) {
+	data, err := json.Marshal(checksEntry{Delay: isoduration.Duration(1500 * time.Millisecond)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"delay":"PT1.5S"`) {
+		t.Fatalf("checksEntry JSON = %s, want ISO 8601 duration", data)
 	}
 }
 

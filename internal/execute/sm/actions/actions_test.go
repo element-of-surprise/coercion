@@ -15,7 +15,9 @@ import (
 	"github.com/element-of-surprise/coercion/workflow/context"
 	"github.com/element-of-surprise/coercion/workflow/errors"
 
+	"github.com/gostdlib/base/concurrency/sync"
 	"github.com/gostdlib/base/statemachine"
+	"github.com/gostdlib/base/values/chans"
 	"github.com/kylelemons/godebug/pretty"
 )
 
@@ -29,6 +31,10 @@ type fakeUpdater struct {
 	updates []*workflow.Action
 	// attempts holds len(action.Attempts) at the time of each update, as updates holds pointers that change later.
 	attempts []int
+	// statuses holds the action's status at the time of each update.
+	statuses []workflow.Status
+	// onUpdate, if set, is called after each update is recorded.
+	onUpdate func()
 	index    int
 	retErrOn int
 
@@ -54,6 +60,10 @@ func (f *fakeUpdater) UpdateAction(ctx context.Context, action *workflow.Action)
 	}
 	f.updates = append(f.updates, action)
 	f.attempts = append(f.attempts, len(action.Attempts.Get()))
+	f.statuses = append(f.statuses, action.State.Get().Status)
+	if f.onUpdate != nil {
+		f.onUpdate()
+	}
 	return nil
 }
 
@@ -439,7 +449,7 @@ func TestExec(t *testing.T) {
 	for _, test := range tests {
 		updater := newFakeUpdater()
 
-		err := sm.exec(t.Context(), test.action, test.plugin, updater)
+		err := sm.exec(t.Context(), Data{Action: test.action, plugin: test.plugin, Updater: updater})
 
 		switch {
 		case err == nil && test.wantErr:
@@ -536,22 +546,272 @@ func TestRun(t *testing.T) {
 			cancel()
 		}
 
-		resp := run(ctx, &testplugin.Plugin{AlwaysRespond: true}, test.req)
-		switch {
-		case test.wantErr && resp.Err == nil:
-			t.Errorf("TestRun(%s): got err == nil, want error != nil", test.name)
-		case !test.wantErr && resp.Err != nil:
-			t.Errorf("TestRun(%s): got err == %v, want error == nil", test.name, resp.Err)
-		case test.wantTimeout && !resp.timeout:
-			t.Errorf("TestRun(%s): got timeout == false, want timeout == true", test.name)
-		case !test.wantTimeout && resp.timeout:
-			t.Errorf("TestRun(%s): got timeout == true, want timeout == false", test.name)
-		case test.wantErr || test.wantTimeout:
+		out := run(ctx, &testplugin.Plugin{AlwaysRespond: true}, test.req, nil)
+		want := outcomeTypeReply
+		if test.wantTimeout {
+			want = outcomeTypeTimeout
+		}
+		if out.Type() != want {
+			t.Errorf("TestRun(%s): got %v, want %v", test.name, out.Type(), want)
 			continue
 		}
-
-		if diff := pretty.Compare(test.wantResp, resp.Resp); diff != "" {
+		if out.Type() != outcomeTypeReply {
+			continue
+		}
+		reply := out.Reply()
+		if (reply.err != nil) != test.wantErr {
+			t.Errorf("TestRun(%s): got err %v, want error != nil == %v", test.name, reply.err, test.wantErr)
+			continue
+		}
+		if test.wantErr {
+			continue
+		}
+		if diff := pretty.Compare(test.wantResp, reply.resp); diff != "" {
 			t.Errorf("TestRun(%s): unexpected response: -want/+got:\n%s", test.name, diff)
+		}
+	}
+}
+
+// hookPlugin is the testing plugin with its Execute replaced by execute.
+type hookPlugin struct {
+	*testplugin.Plugin
+	execute func(ctx context.Context, req any) (any, *plugins.Error)
+}
+
+func (h hookPlugin) Execute(ctx context.Context, req any) (any, *plugins.Error) {
+	h.Calls.Add(1)
+	return h.execute(ctx, req)
+}
+
+func TestInterrupt(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	pluginErr := &plugins.Error{Message: "plugin error"}
+	// release ends the plugins that outlive their attempt's timeout.
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+
+	tests := []struct {
+		name string
+		// retries and timeout are the action's; timeout defaults to a minute.
+		retries int
+		timeout time.Duration
+		// execute is the plugin's Execute. interrupt is the action's interrupt and stopped is closed when execute sees
+		// its Context end.
+		execute func(ctx context.Context, interrupt func(), stopped chan struct{}) (any, *plugins.Error)
+		// closeBefore closes the interrupt before the action runs.
+		closeBefore bool
+		// closeOnWrite, if set, is the write of the action, from 1, that closes the interrupt.
+		closeOnWrite int
+		// closeOnEnd closes the interrupt when the first attempt's end is taken, after the attempt ended but before it
+		// is classified.
+		closeOnEnd bool
+
+		wantCalls    int64
+		wantAttempts []workflow.Attempt
+		// wantWrites holds the action's status at each write.
+		wantWrites  []workflow.Status
+		wantStatus  workflow.Status
+		wantErr     bool
+		wantStopped bool
+	}{
+		{
+			name:    "Success: an interrupt during an attempt cuts it short, cancels its Context and Cancels the action with the attempt in one write",
+			retries: 3,
+			execute: func(ctx context.Context, interrupt func(), stopped chan struct{}) (any, *plugins.Error) {
+				interrupt()
+				<-ctx.Done()
+				close(stopped)
+				return nil, &plugins.Error{Message: "context done"}
+			},
+			wantCalls:    1,
+			wantAttempts: []workflow.Attempt{{Err: &plugins.Error{Message: interruptMsg}, Start: now, End: now}},
+			wantWrites:   []workflow.Status{workflow.Cancelled, workflow.Cancelled},
+			wantStatus:   workflow.Cancelled,
+			wantErr:      true,
+			wantStopped:  true,
+		},
+		{
+			name:    "Success: an interrupt closed before the action runs starts no attempt",
+			retries: 3,
+			execute: func(ctx context.Context, interrupt func(), stopped chan struct{}) (any, *plugins.Error) {
+				return testplugin.Resp{Arg: "ok"}, nil
+			},
+			closeBefore: true,
+			wantWrites:  []workflow.Status{workflow.Cancelled},
+			wantStatus:  workflow.Cancelled,
+			wantErr:     true,
+		},
+		{
+			name:    "Success: an interrupt after a retryable failure with retries left starts no retry, and the failed attempt is kept",
+			retries: 3,
+			execute: func(ctx context.Context, interrupt func(), stopped chan struct{}) (any, *plugins.Error) {
+				return nil, pluginErr
+			},
+			closeOnWrite: 1,
+			wantCalls:    1,
+			wantAttempts: []workflow.Attempt{{Err: &plugins.Error{Message: pluginErr.Message}, Start: now, End: now}},
+			wantWrites:   []workflow.Status{workflow.Running, workflow.Cancelled},
+			wantStatus:   workflow.Cancelled,
+			wantErr:      true,
+		},
+		{
+			name:    "Error: a permanent failure stays a failure though an interrupt follows it",
+			retries: 3,
+			execute: func(ctx context.Context, interrupt func(), stopped chan struct{}) (any, *plugins.Error) {
+				return nil, &plugins.Error{Message: "permanent", Permanent: true}
+			},
+			closeOnWrite: 1,
+			wantCalls:    1,
+			wantAttempts: []workflow.Attempt{{Err: &plugins.Error{Message: "permanent", Permanent: true}, Start: now, End: now}},
+			wantWrites:   []workflow.Status{workflow.Running, workflow.Failed},
+			wantStatus:   workflow.Failed,
+			wantErr:      true,
+		},
+		{
+			name:    "Success: an attempt that finished before the interrupt keeps its result",
+			retries: 3,
+			execute: func(ctx context.Context, interrupt func(), stopped chan struct{}) (any, *plugins.Error) {
+				return testplugin.Resp{Arg: "ok"}, nil
+			},
+			closeOnWrite: 1,
+			wantCalls:    1,
+			wantAttempts: []workflow.Attempt{{Resp: testplugin.Resp{Arg: "ok"}, Start: now, End: now}},
+			wantWrites:   []workflow.Status{workflow.Running, workflow.Completed},
+			wantStatus:   workflow.Completed,
+		},
+		{
+			name: "Error: an interrupt in the wait after the only attempt allowed failed leaves the action Failed",
+			execute: func(ctx context.Context, interrupt func(), stopped chan struct{}) (any, *plugins.Error) {
+				return nil, pluginErr
+			},
+			closeOnWrite: 1,
+			wantCalls:    1,
+			wantAttempts: []workflow.Attempt{{Err: &plugins.Error{Message: pluginErr.Message}, Start: now, End: now}},
+			wantWrites:   []workflow.Status{workflow.Running, workflow.Failed},
+			wantStatus:   workflow.Failed,
+			wantErr:      true,
+		},
+		{
+			name:    "Error: an interrupt in the wait after the last retry failed leaves the action Failed",
+			retries: 1,
+			execute: func(ctx context.Context, interrupt func(), stopped chan struct{}) (any, *plugins.Error) {
+				return nil, pluginErr
+			},
+			closeOnWrite: 2,
+			wantCalls:    2,
+			wantAttempts: []workflow.Attempt{
+				{Err: &plugins.Error{Message: pluginErr.Message}, Start: now, End: now},
+				{Err: &plugins.Error{Message: pluginErr.Message}, Start: now, End: now},
+			},
+			wantWrites: []workflow.Status{workflow.Running, workflow.Running, workflow.Failed},
+			wantStatus: workflow.Failed,
+			wantErr:    true,
+		},
+		{
+			name:    "Success: an attempt that timed out before the interrupt is a timeout, and the interrupt stops the retry",
+			retries: 3,
+			timeout: 10 * time.Millisecond,
+			execute: func(ctx context.Context, interrupt func(), stopped chan struct{}) (any, *plugins.Error) {
+				<-ctx.Done()
+				<-release
+				return nil, &plugins.Error{Message: "context done"}
+			},
+			closeOnEnd:   true,
+			wantCalls:    1,
+			wantAttempts: []workflow.Attempt{{Err: &plugins.Error{Message: pluginTimeoutMsg}, Start: now, End: now}},
+			wantWrites:   []workflow.Status{workflow.Running, workflow.Cancelled},
+			wantStatus:   workflow.Cancelled,
+			wantErr:      true,
+		},
+		{
+			name:    "Error: an attempt that timed out before the interrupt, with no retries left, leaves the action Failed",
+			timeout: 10 * time.Millisecond,
+			execute: func(ctx context.Context, interrupt func(), stopped chan struct{}) (any, *plugins.Error) {
+				<-ctx.Done()
+				<-release
+				return nil, &plugins.Error{Message: "context done"}
+			},
+			closeOnEnd:   true,
+			wantCalls:    1,
+			wantAttempts: []workflow.Attempt{{Err: &plugins.Error{Message: pluginTimeoutMsg}, Start: now, End: now}},
+			wantWrites:   []workflow.Status{workflow.Running, workflow.Failed},
+			wantStatus:   workflow.Failed,
+			wantErr:      true,
+		},
+	}
+
+	for _, test := range tests {
+		ch := make(chan struct{})
+		interrupt := sync.OnceFunc(func() { close(ch) })
+		if test.closeBefore {
+			interrupt()
+		}
+		// now is first called for the first attempt's start, then for its end.
+		nows := 0
+		sm := Runner{nower: func() time.Time {
+			nows++
+			if test.closeOnEnd && nows == 2 {
+				interrupt()
+			}
+			return now
+		}}
+		stopped := make(chan struct{})
+		plugin := hookPlugin{
+			Plugin: &testplugin.Plugin{},
+			execute: func(ctx context.Context, req any) (any, *plugins.Error) {
+				return test.execute(ctx, interrupt, stopped)
+			},
+		}
+		updater := newFakeUpdater()
+		writes := 0
+		updater.onUpdate = func() {
+			writes++
+			if writes == test.closeOnWrite {
+				interrupt()
+			}
+		}
+		timeout := test.timeout
+		if timeout == 0 {
+			timeout = time.Minute
+		}
+		action := &workflow.Action{Plugin: testplugin.Name, Timeout: timeout, Retries: test.retries, Req: testplugin.Req{}}
+		action.State.Set(workflow.State{Status: workflow.Running})
+
+		req := statemachine.Request[Data]{
+			Ctx:  WithInterrupt(t.Context(), ch),
+			Data: Data{Action: action, Updater: updater, plugin: plugin},
+		}
+		req = sm.Execute(req)
+		req = sm.End(req)
+
+		if test.wantErr != (req.Err != nil) {
+			t.Errorf("TestInterrupt(%s): got err == %v, want err != nil == %v", test.name, req.Err, test.wantErr)
+		}
+		gotInterrupted := errors.Is(req.Err, ErrInterrupted)
+		if wantInterrupted := test.wantStatus == workflow.Cancelled; gotInterrupted != wantInterrupted {
+			t.Errorf("TestInterrupt(%s): got err %v, want it to report the interrupt == %v", test.name, req.Err, wantInterrupted)
+		}
+		if got := action.State.Get().Status; got != test.wantStatus {
+			t.Errorf("TestInterrupt(%s): got status %v, want %v", test.name, got, test.wantStatus)
+		}
+		if got := plugin.Calls.Load(); got != test.wantCalls {
+			t.Errorf("TestInterrupt(%s): got %d plugin calls, want %d", test.name, got, test.wantCalls)
+		}
+		if diff := pretty.Compare(test.wantAttempts, action.Attempts.Get()); diff != "" {
+			t.Errorf("TestInterrupt(%s): attempts: -want/+got:\n%s", test.name, diff)
+		}
+		if diff := pretty.Compare(test.wantWrites, updater.statuses); diff != "" {
+			t.Errorf("TestInterrupt(%s): status at each write: -want/+got:\n%s", test.name, diff)
+		}
+		if test.wantStopped {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			_, r := chans.Get(ctx, stopped)
+			cancel()
+			if !r.Closed() {
+				t.Errorf("TestInterrupt(%s): the plugin's Context did not end", test.name)
+			}
 		}
 	}
 }

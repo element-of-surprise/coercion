@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/gostdlib/base/retry/exponential"
-	"zombiezen.com/go/sqlite"
+	"github.com/gostdlib/db/sqlite"
 
 	"github.com/element-of-surprise/coercion/workflow/errors"
 )

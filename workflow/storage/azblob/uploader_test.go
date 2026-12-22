@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/element-of-surprise/coercion/workflow"
 	"github.com/element-of-surprise/coercion/workflow/context"
 	"github.com/element-of-surprise/coercion/workflow/errors"
@@ -183,6 +184,18 @@ func TestUploadPlan(t *testing.T) {
 			wantObject:       true,
 			wantEntryStatus:  workflow.Running,
 			wantObjectStatus: workflow.Running,
+		},
+		{
+			name:             "Error: a failed sub-object update on a submitted plan keeps its entry",
+			createFirst:      true,
+			uploadPlanType:   uptUpdate,
+			status:           workflow.NotStarted,
+			fail:             failSubObjects,
+			wantEntry:        true,
+			wantObject:       true,
+			wantEntryStatus:  workflow.NotStarted,
+			wantObjectStatus: workflow.NotStarted,
+			wantErr:          true,
 		},
 		{
 			name:             "Success: completion rewrites the entry and object",
@@ -379,7 +392,7 @@ func TestUploadPlanEntry(t *testing.T) {
 				t.Fatalf("TestUploadPlanEntry(%s): failed to create metadata: %v", test.name, err)
 			}
 
-			err = u.uploadPlanEntry(ctx, plan, md)
+			err = u.uploadPlanEntry(ctx, plan, md, "")
 
 			switch {
 			case err == nil && test.wantErr:
@@ -412,6 +425,44 @@ func TestUploadPlanEntry(t *testing.T) {
 				t.Errorf("TestUploadPlanEntry(%s): entry ID mismatch: got %v, want %v", test.name, entry.ID, plan.ID)
 			}
 		})
+	}
+}
+
+func TestPlanEntryLostAcknowledgement(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	fake, u := setupUploaderTest(t)
+	plan := createUploadTestPlan(false)
+	md, err := planToMetadata(ctx, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	container := containerForPlan(u.prefix, plan.ID)
+	name := planEntryBlobName(plan.ID)
+	if err := u.uploadPlanEntry(ctx, plan, md, ""); err != nil {
+		t.Fatal(err)
+	}
+	original, err := fake.GetBlobVersion(ctx, container, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setStatus(plan, workflow.Running)
+	md, err = planToMetadata(ctx, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := u.uploadPlanEntry(ctx, plan, md, original.ETag); err != nil {
+		t.Fatal(err)
+	}
+	// Repeat the PUT with its original condition, as the SDK does when the first reply is lost.
+	if err := u.uploadPlanEntry(ctx, plan, md, original.ETag); err != nil {
+		t.Fatalf("retry of committed entry: %v", err)
+	}
+	// The body alone is not authoritative. Different metadata must not acknowledge this request.
+	md[mdKeyState] = original.Metadata[mdKeyState]
+	if err := u.uploadPlanEntry(ctx, plan, md, original.ETag); !bloberror.HasCode(err, bloberror.ConditionNotMet) {
+		t.Errorf("retry with different state metadata: got %v, want a failed precondition", err)
 	}
 }
 

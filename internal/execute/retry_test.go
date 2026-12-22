@@ -363,9 +363,8 @@ func TestResumeOrExit(t *testing.T) {
 			t.Errorf("TestResumeOrExit(%s): got err == %s, want err == nil", test.name, err)
 			continue
 		case err != nil:
-			// retryResume (retry.go) runs resumeOrExit under context.Tasks(ctx).Run with e.retryBoff, and that
-			// Backoff's Retry (github.com/Azure/retry/exponential) stops retrying once errors.Is(err, ErrPermanent).
-			// A storage error that ran out of retries is permanent, so resumeOrExit passing it on would end the attempts.
+			// The daemon's backoff stops on permanent errors, so passing through an exhausted storage retry would
+			// end recovery attempts.
 			if errors.Is(err, errors.ErrPermanent) {
 				t.Errorf("TestResumeOrExit(%s): got a permanent error, want one that is attempted again", test.name)
 			}

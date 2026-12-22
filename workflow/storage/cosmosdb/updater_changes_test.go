@@ -76,7 +76,7 @@ func TestUpdateChanges(t *testing.T) {
 		v := &Vault{
 			reader:  r,
 			creator: creator{mu: mu, client: store, reader: r},
-			updater: newUpdater(mu, store, defaultIOpts),
+			updater: newUpdater(mu, "", store, defaultIOpts),
 		}
 
 		plan := NewTestPlan()

@@ -10,8 +10,9 @@ import (
 	"github.com/element-of-surprise/coercion/internal/private"
 	"github.com/element-of-surprise/coercion/workflow/errors"
 	"github.com/element-of-surprise/coercion/workflow/storage"
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
+	"github.com/gostdlib/db/safe"
+	"github.com/gostdlib/db/sqlite"
+	"github.com/gostdlib/db/sqlite/sqlitex"
 )
 
 var _ storage.Updater = updater{}
@@ -42,7 +43,7 @@ func (k kv[T]) String() string {
 // capture the parameters passed to the statement. Calling Prepare() will
 // return a *sqlite.Stmt that can be executed.
 type Stmt struct {
-	q      string
+	q      safe.Query
 	text   []kv[string]
 	_int64 []kv[int64]
 	_null  []string
@@ -80,8 +81,8 @@ func (s *Stmt) Prepare(ctx context.Context, c *sqlite.Conn, errType errors.Type)
 	return stmt, nil
 }
 
-// Query sets the query string for the statement.
-func (s *Stmt) Query(q string) {
+// Query sets the query for the statement.
+func (s *Stmt) Query(q safe.Query) {
 	s.q = q
 }
 
@@ -148,7 +149,7 @@ func (c *CaptureStmts) Capture(stmt Stmt) {
 	if c == nil {
 		return
 	}
-	if strings.HasPrefix(strings.TrimSpace(strings.ToLower(stmt.q)), "insert") {
+	if strings.HasPrefix(strings.TrimSpace(strings.ToLower(stmt.q.String())), "insert") {
 		c.insert = append(c.insert, stmt)
 		return
 	}

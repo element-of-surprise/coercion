@@ -1,16 +1,18 @@
 package sqlite
 
-var tables = []string{
-	planSchema,
-	blocksSchema,
-	checksSchema,
-	sequencesSchema,
-	actionsSchema,
-	deferredActionsSchema,
-	deferBatchesSchema,
+import "github.com/gostdlib/db/safe"
+
+var tables = []safe.Query{
+	safe.NewSafe(planSchema),
+	safe.NewSafe(blocksSchema),
+	safe.NewSafe(checksSchema),
+	safe.NewSafe(sequencesSchema),
+	safe.NewSafe(actionsSchema),
+	safe.NewSafe(deferredActionsSchema),
+	safe.NewSafe(deferBatchesSchema),
 }
 
-var planSchema = `
+const planSchema = `
 CREATE Table If Not Exists plans (
 	id TEXT PRIMARY KEY,
 	group_id TEXT NOT NULL,
@@ -37,19 +39,18 @@ CREATE Table If Not Exists plans (
 type column struct {
 	table string
 	name  string
-	// def is the column definition ALTER TABLE ADD COLUMN takes. It needs a DEFAULT for rows that already exist.
-	def string
+	add   safe.Query
 }
 
 // addedColumns are the columns added to tables after they were first released, in the order they were added.
 var addedColumns = []column{
 	// runtime_update holds Plan.RuntimeUpdate, the heartbeat startup recovery ages a running Plan out by.
-	{table: "plans", name: "runtime_update", def: "INTEGER NOT NULL DEFAULT 0"},
+	{table: "plans", name: "runtime_update", add: safe.NewSafe("ALTER TABLE plans ADD COLUMN runtime_update INTEGER NOT NULL DEFAULT 0;")},
 	// bypassifbypassed holds Block.BypassIfBypassed as a JSON list of Keys. NULL when there are none.
-	{table: "blocks", name: "bypassifbypassed", def: "BLOB"},
+	{table: "blocks", name: "bypassifbypassed", add: safe.NewSafe("ALTER TABLE blocks ADD COLUMN bypassifbypassed BLOB;")},
 }
 
-var blocksSchema = `
+const blocksSchema = `
 CREATE Table If Not Exists blocks (
     id TEXT PRIMARY KEY,
     key TEXT,
@@ -73,7 +74,7 @@ CREATE Table If Not Exists blocks (
     state_end INTEGER NOT NULL
 );`
 
-var checksSchema = `
+const checksSchema = `
 CREATE Table If Not Exists checks (
     id TEXT PRIMARY KEY,
     key TEXT,
@@ -85,7 +86,7 @@ CREATE Table If Not Exists checks (
     state_end INTEGER NOT NULL
 );`
 
-var sequencesSchema = `
+const sequencesSchema = `
 CREATE Table If Not Exists sequences (
     id TEXT PRIMARY KEY,
     key TEXT,
@@ -99,7 +100,7 @@ CREATE Table If Not Exists sequences (
     state_end INTEGER NOT NULL
 );`
 
-var actionsSchema = `
+const actionsSchema = `
 CREATE Table If Not Exists actions (
     id TEXT PRIMARY KEY,
     key TEXT,
@@ -117,7 +118,7 @@ CREATE Table If Not Exists actions (
     state_end INTEGER NOT NULL
 );`
 
-var deferredActionsSchema = `
+const deferredActionsSchema = `
 CREATE Table If Not Exists deferredactions (
     id TEXT PRIMARY KEY,
     plan_id TEXT NOT NULL,
@@ -127,7 +128,7 @@ CREATE Table If Not Exists deferredactions (
     state_end INTEGER NOT NULL
 );`
 
-var deferBatchesSchema = `
+const deferBatchesSchema = `
 CREATE Table If Not Exists deferbatches (
     id TEXT PRIMARY KEY,
     plan_id TEXT NOT NULL,
@@ -143,21 +144,21 @@ CREATE Table If Not Exists deferbatches (
     state_end INTEGER NOT NULL
 );`
 
-var indexes = []string{
-	`CREATE INDEX If Not Exists idx_plans ON plans(id, group_id, state_status, state_start, state_end, reason);`,
+var indexes = []safe.Query{
+	safe.NewSafe(`CREATE INDEX If Not Exists idx_plans ON plans(id, group_id, state_status, state_start, state_end, reason);`),
 	// idx_plans_submit orders the keyset pages that List and Search read, so a page doesn't scan and sort all plans.
-	`CREATE INDEX If Not Exists idx_plans_submit ON plans(submit_time DESC, id DESC);`,
-	`CREATE INDEX If Not Exists idx_blocks ON blocks(id, key, plan_id, state_status, state_start, state_end);`,
-	`CREATE INDEX If Not Exists idx_checks ON checks(id, key, plan_id, state_status, state_start, state_end);`,
-	`CREATE INDEX If Not Exists idx_sequences ON sequences(id, key, plan_id, state_status, state_start, state_end);`,
-	`CREATE INDEX If Not Exists idx_actions ON actions(id, key, plan_id, state_status, state_start, state_end, plugin);`,
-	`CREATE INDEX If Not Exists idx_deferredactions ON deferredactions(id, plan_id, state_status, state_start, state_end);`,
-	`CREATE INDEX If Not Exists idx_deferbatches ON deferbatches(id, plan_id, deferredactions_id, state_status, state_start, state_end);`,
+	safe.NewSafe(`CREATE INDEX If Not Exists idx_plans_submit ON plans(submit_time DESC, id DESC);`),
+	safe.NewSafe(`CREATE INDEX If Not Exists idx_blocks ON blocks(id, key, plan_id, state_status, state_start, state_end);`),
+	safe.NewSafe(`CREATE INDEX If Not Exists idx_checks ON checks(id, key, plan_id, state_status, state_start, state_end);`),
+	safe.NewSafe(`CREATE INDEX If Not Exists idx_sequences ON sequences(id, key, plan_id, state_status, state_start, state_end);`),
+	safe.NewSafe(`CREATE INDEX If Not Exists idx_actions ON actions(id, key, plan_id, state_status, state_start, state_end, plugin);`),
+	safe.NewSafe(`CREATE INDEX If Not Exists idx_deferredactions ON deferredactions(id, plan_id, state_status, state_start, state_end);`),
+	safe.NewSafe(`CREATE INDEX If Not Exists idx_deferbatches ON deferbatches(id, plan_id, deferredactions_id, state_status, state_start, state_end);`),
 	// The idx_*_plan_id indexes let Delete find a plan's rows in each table without scanning it.
-	`CREATE INDEX If Not Exists idx_blocks_plan_id ON blocks(plan_id);`,
-	`CREATE INDEX If Not Exists idx_checks_plan_id ON checks(plan_id);`,
-	`CREATE INDEX If Not Exists idx_sequences_plan_id ON sequences(plan_id);`,
-	`CREATE INDEX If Not Exists idx_actions_plan_id ON actions(plan_id);`,
-	`CREATE INDEX If Not Exists idx_deferredactions_plan_id ON deferredactions(plan_id);`,
-	`CREATE INDEX If Not Exists idx_deferbatches_plan_id ON deferbatches(plan_id);`,
+	safe.NewSafe(`CREATE INDEX If Not Exists idx_blocks_plan_id ON blocks(plan_id);`),
+	safe.NewSafe(`CREATE INDEX If Not Exists idx_checks_plan_id ON checks(plan_id);`),
+	safe.NewSafe(`CREATE INDEX If Not Exists idx_sequences_plan_id ON sequences(plan_id);`),
+	safe.NewSafe(`CREATE INDEX If Not Exists idx_actions_plan_id ON actions(plan_id);`),
+	safe.NewSafe(`CREATE INDEX If Not Exists idx_deferredactions_plan_id ON deferredactions(plan_id);`),
+	safe.NewSafe(`CREATE INDEX If Not Exists idx_deferbatches_plan_id ON deferbatches(plan_id);`),
 }

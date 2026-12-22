@@ -14,6 +14,13 @@ import (
 )
 
 // Recovery restarts execution of a Plan that has already started running, but the service crashed before it completed.
+//
+// A cancellation request lives only in the process it was made in, so a restart loses it: recovery never rebuilds it,
+// and the run's new Cancellation is the only one that counts. What an earlier request did is kept as stored: a block
+// it left partial stays Cancelled, with its cleanup finished (see FinishCancelledBlock), and a sequence it let start
+// is still admitted. A Cancelled block does not cancel the Plan: the blocks after it run, unless the live run had
+// already begun the Plan's deferred work, which only cancellation does while blocks are left. The Plan then ends
+// Cancelled unless something fails (see Data.cancelled).
 func (s *States) Recovery(req statemachine.Request[Data]) statemachine.Request[Data] {
 	context.Log(req.Ctx).Info("recovery state started")
 	defer func() {
@@ -30,6 +37,8 @@ func (s *States) Recovery(req statemachine.Request[Data]) statemachine.Request[D
 	req.Ctx = context.SetGroupID(req.Ctx, plan.GroupID)
 
 	wasRunning := plan.State.Get().Status == workflow.Running
+	// Read before fixPlan, which resets deferred work cut short to run again.
+	cleanup := wasRunning && cleanupStarted(plan)
 	before := changes.Record(plan)
 	cut := s.fixPlan(plan)
 	// A live run runs the DeferredChecks of a block that failed, then the Plan's DeferredActions and DeferredChecks,
@@ -37,6 +46,16 @@ func (s *States) Recovery(req statemachine.Request[Data]) statemachine.Request[D
 	var blockDeferred *workflow.Block
 	if plan.State.Get().Status == workflow.Failed {
 		blockDeferred = unfinishedBlockDeferred(plan)
+		// A Cancelled block may also be left unfinished with its DeferredChecks done, if the Plan's ContChecks failed
+		// meanwhile: it is finished from what is stored before the deferred batches are selected.
+		if blockDeferred == nil {
+			blockDeferred = unfinishedCancelledBlock(plan)
+		}
+		// fixPlan may have failed the Plan before it fixed the blocks, and the settling below would fail a ContChecks
+		// pass of a Cancelled block that the crash only cut.
+		if blockDeferred != nil && blockDeferred.State.Get().Status == workflow.Cancelled {
+			s.fixBlock(blockDeferred)
+		}
 	}
 	deferred := plan.State.Get().Status == workflow.Failed && (blockDeferred != nil || !deferredDone(plan))
 	if st := plan.State.Get().Status; st == workflow.Failed || st == workflow.Stopped {
@@ -69,6 +88,10 @@ func (s *States) Recovery(req statemachine.Request[Data]) statemachine.Request[D
 		req.Err = errors.E(req.Ctx, errors.CatInternal, errors.TypeStorageUpdate, fmt.Errorf("recovery could not write Plan(%s): %w", plan.ID, err))
 		return req
 	}
+
+	// cancelled is what an earlier request left stored, which PlanDeferredActions and End read. ExecuteBlock and
+	// ExecuteSequences set it too for a request this run gets.
+	req.Data.cancelled = cleanup || cancelledBlocks(plan)
 	switch status {
 	case workflow.NotStarted:
 		req.Next = nil
@@ -96,9 +119,9 @@ func (s *States) Recovery(req statemachine.Request[Data]) statemachine.Request[D
 	if deferred {
 		if blockDeferred != nil {
 			// BlockDeferredChecks runs the failed block's DeferredChecks and BlockEnd then moves on to the Plan's
-			// deferred work, as in a live run.
+			// deferred work, as in a live run. A Cancelled block keeps its Cancelled state.
 			req.Data.blocks = []block{{block: blockDeferred, contCheckResult: make(chan error, 1)}}
-			req.Next = s.BlockDeferredChecks
+			req.Next = s.blockDeferredState(blockDeferred)
 			return req
 		}
 		// The Plan has failed, so only its deferred work is left. PlanDeferredActions picks the batches for a failed
@@ -107,7 +130,31 @@ func (s *States) Recovery(req statemachine.Request[Data]) statemachine.Request[D
 		return req
 	}
 
-	if blocksCompleted(plan) {
+	// The blocks left to run. Once the Plan's deferred work has begun, none is.
+	var queue []block
+	if !cleanup {
+		queue = resumeQueue(plan)
+	}
+	if len(queue) > 0 {
+		req.Data.contCheckResult = make(chan error, 1)
+	}
+
+	if b := unfinishedCancelledBlock(plan); b != nil {
+		// A Cancelled block is finished from what is stored before anything else runs, so a genuine failure of its
+		// cleanup fails the Plan before a later block is entered.
+		req.Data.blocks = append([]block{{block: b, contCheckResult: make(chan error, 1)}}, queue...)
+		req.Next = s.FinishCancelledBlock
+		return req
+	}
+
+	if cleanup {
+		// The live run went on to the Plan's deferred work with blocks left, which only cancellation does: that work is
+		// finished, honoring the batches already run, and no block is entered.
+		req.Next = s.PlanDeferredActions
+		return req
+	}
+
+	if len(queue) == 0 {
 		// Every block is done, so no new loop of the Plan's ContChecks may start: go on to the PostChecks and the
 		// deferred work, which PlanDeferredActions picks from what is stored, as a live run does after its last block.
 		// PlanPostChecks runs a pass the crash cut short once more, where a live run drains it.
@@ -115,14 +162,34 @@ func (s *States) Recovery(req statemachine.Request[Data]) statemachine.Request[D
 		return req
 	}
 
-	// Setup our internal block objects that are used to track the state of the blocks.
-	for _, b := range req.Data.Plan.Blocks {
-		req.Data.blocks = append(req.Data.blocks, block{block: b, contCheckResult: make(chan error, 1)})
-	}
-	req.Data.contCheckResult = make(chan error, 1)
-
+	req.Data.blocks = queue
 	req.Next = s.PlanBypassChecks
 	return req
+}
+
+// resumeQueue returns the blocks of p that recovery runs, in order: every one not finished. A Running block keeps its
+// place at the head of the queue, as ExecuteBlock routes a ContChecks failure by the head.
+func resumeQueue(p *workflow.Plan) []block {
+	var queue []block
+	for _, b := range p.Blocks {
+		if isCompleted(b) {
+			continue
+		}
+		queue = append(queue, block{block: b, contCheckResult: make(chan error, 1)})
+	}
+	return queue
+}
+
+// cleanupStarted reports whether the live run of the Running Plan p had begun its deferred work while blocks were left
+// to run, which only cancellation does (see cancelRun). It reads p as stored, before fixPlan resets work cut short.
+func cleanupStarted(p *workflow.Plan) bool {
+	if blocksCompleted(p) {
+		return false
+	}
+	if da := p.DeferredActions; da != nil && da.State.Get().Status != workflow.NotStarted {
+		return true
+	}
+	return p.DeferredChecks != nil && p.DeferredChecks.State.Get().Status != workflow.NotStarted
 }
 
 func fixAction(a *workflow.Action) {
@@ -222,6 +289,7 @@ func fixChecks(c *workflow.Checks) {
 	completed := 0
 	running := 0
 	failed := 0
+	cancelled := 0
 	for _, a := range c.Actions {
 		fixAction(a)
 		switch a.State.Get().Status {
@@ -233,6 +301,8 @@ func fixChecks(c *workflow.Checks) {
 			failed++
 		case workflow.Stopped:
 			stopped++
+		case workflow.Cancelled:
+			cancelled++
 		}
 	}
 
@@ -247,6 +317,22 @@ func fixChecks(c *workflow.Checks) {
 		failRunning(c.Actions)
 		state := c.State.Get()
 		state.Status = workflow.Failed
+		state.End = time.Now()
+		c.State.Set(state)
+	case cancelled > 0:
+		// A cancellation request interrupted the checks and the crash came before they were written Cancelled. An
+		// action left to retry is Cancelled too. Recovery runs the Plan's checks again if blocks are left to run (see
+		// skipRecoveredChecks).
+		for _, a := range c.Actions {
+			if a.State.Get().Status == workflow.Running {
+				state := a.State.Get()
+				state.Status = workflow.Cancelled
+				state.End = time.Now()
+				a.State.Set(state)
+			}
+		}
+		state := c.State.Get()
+		state.Status = workflow.Cancelled
 		state.End = time.Now()
 		c.State.Set(state)
 	case completed == len(c.Actions):
@@ -320,14 +406,14 @@ func fixSeq(s *workflow.Sequence) {
 		state.Status = workflow.Failed
 		state.End = time.Now()
 		s.State.Set(state)
-	case completed == 0 && running == 0:
-		s.State.Set(workflow.State{Status: workflow.NotStarted})
 	case completed == len(s.Actions):
 		state := s.State.Get()
 		state.Status = workflow.Completed
 		state.End = time.Now()
 		s.State.Set(state)
 	}
+	// Otherwise the sequence stays Running, even if fixAction reset every action it started: it was admitted, and
+	// resetting it would erase that, so a cancellation request made after this recovery would skip its actions left.
 }
 
 // fixDeferBatch is the DeferBatch analogue of fixSeq: it takes a batch that was
@@ -483,18 +569,32 @@ func deferredActionsTerminal(da *workflow.DeferredActions) bool {
 		return true
 	}
 	switch da.State.Get().Status {
-	case workflow.Completed, workflow.Failed, workflow.Stopped:
+	case workflow.Completed, workflow.Failed, workflow.Stopped, workflow.Cancelled:
 		return true
 	}
 	return false
 }
 
+// fixBlock settles a recovered block from what is stored. A block that was Running stays Running while it has work
+// left, its sequences included, even if none of them has started: it was entered, so it is not entered again and keeps
+// its start.
 func (s *States) fixBlock(b *workflow.Block) {
 	switch b.State.Get().Status {
 	case workflow.Running:
-	case workflow.Failed:
-		// A block is written Failed before its DeferredChecks run, so they may have been cut short.
+	case workflow.Failed, workflow.Cancelled:
+		// A block is written Failed, or Cancelled, before its DeferredChecks run, so they may have been cut short.
 		fixChecks(b.DeferredChecks)
+		if b.State.Get().Status == workflow.Cancelled {
+			// Its ContChecks loop is not started again: FinishCancelledBlock takes their last outcome, as BlockEnd would.
+			fixCutContChecks(b.ContChecks)
+			return
+		}
+		// BlockEnd writes the End of a failed block after its DeferredChecks. Once they are done, nothing is left that
+		// would write it, so it is written here.
+		if state := b.State.Get(); state.End.IsZero() && (b.DeferredChecks == nil || b.DeferredChecks.State.Get().Status != workflow.NotStarted) {
+			state.End = time.Now()
+			b.State.Set(state)
+		}
 		return
 	default:
 		return
@@ -523,18 +623,11 @@ func (s *States) fixBlock(b *workflow.Block) {
 		}
 	}
 
-	var completed, failed, stopped, running int
+	stopped := 0
 	for _, seq := range b.Sequences {
 		fixSeq(seq)
-		switch seq.State.Get().Status {
-		case workflow.Completed:
-			completed++
-		case workflow.Failed:
-			failed++
-		case workflow.Stopped:
+		if seq.State.Get().Status == workflow.Stopped {
 			stopped++
-		case workflow.Running:
-			running++
 		}
 	}
 
@@ -553,15 +646,12 @@ func (s *States) fixBlock(b *workflow.Block) {
 		b.State.Set(state)
 		return
 	}
-
-	switch {
-	case completed == 0 && failed == 0 && running == 0:
-		b.State.Set(workflow.State{Status: workflow.NotStarted})
-	}
+	// Otherwise the block stays Running, even if none of its sequences has started: it was entered, and resetting it
+	// would erase that, so a cancellation request made after this recovery would skip it and its DeferredChecks.
 }
 
 // fixPlan settles a recovered Running Plan from what is stored. If the Plan's ContChecks had failed, it returns the
-// block they cut short for recovery to finish; otherwise the returned cutBlock is empty.
+// block they cut short for recovery to finish. Otherwise the returned cutBlock is empty.
 func (s *States) fixPlan(p *workflow.Plan) cutBlock {
 	if p.State.Get().Status != workflow.Running {
 		return cutBlock{}
@@ -794,7 +884,7 @@ func blocksCompleted(p *workflow.Plan) bool {
 func unfinishedBlockDeferred(p *workflow.Plan) *workflow.Block {
 	for _, b := range p.Blocks {
 		switch b.State.Get().Status {
-		case workflow.Failed, workflow.Running:
+		case workflow.Failed, workflow.Running, workflow.Cancelled:
 		default:
 			continue
 		}
@@ -852,7 +942,8 @@ func checksCompleted(c *workflow.Checks) bool {
 }
 
 // skipRecoveredChecks returns if we should skip execution of recovered checks. This is only
-// valid for PreChecks and BypassChecks. Returns true if checks have already completed execution.
+// valid for PreChecks and BypassChecks. Returns true if checks have already completed execution. Checks a cancellation
+// request cut short are run again: the request was lost with the restart, and no block runs before they pass.
 func skipRecoveredChecks(c *workflow.Checks) bool {
 	if c == nil {
 		return true
@@ -881,7 +972,7 @@ func isCompleted(o workflow.Object) bool {
 		return false
 	}
 	switch state.GetState().Status {
-	case workflow.Completed, workflow.Failed, workflow.Stopped:
+	case workflow.Completed, workflow.Failed, workflow.Stopped, workflow.Cancelled:
 		return true
 	}
 	return false

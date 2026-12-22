@@ -21,9 +21,9 @@ import (
 	"github.com/element-of-surprise/coercion/workflow/storage/sqlite/testing/plugins"
 
 	"github.com/google/uuid"
+	"github.com/gostdlib/db/sqlite"
+	"github.com/gostdlib/db/sqlite/sqlitex"
 	"github.com/kylelemons/godebug/pretty"
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
 )
 
 func TestReaderList(t *testing.T) {
@@ -595,35 +595,43 @@ func TestQueriesUseIndex(t *testing.T) {
 	cursor := &listCursor{submitTime: time.Now().UnixNano(), id: mustUUID().String()}
 	byStatus := storage.Filters{ByStatus: []workflow.Status{workflow.Running, workflow.Completed}}
 	planID := map[string]any{"$plan_id": mustUUID().String()}
+	firstPage := map[string]any{"$page_limit": listPageSize}
+	nextPage := map[string]any{
+		"$page_limit":         listPageSize,
+		"$cursor_submit_time": cursor.submitTime,
+		"$cursor_id":          cursor.id,
+	}
+	explain := func() *sqlitex.Builder {
+		return sqlitex.NewBuilder().Add("EXPLAIN QUERY PLAN ")
+	}
 
 	type test struct {
 		name  string
-		build func() (string, []any, map[string]any)
+		query *sqlitex.Builder
+		named map[string]any
 	}
 	tests := []test{
 		{
-			name: "Success: the first List page is ordered by an index.",
-			build: func() (string, []any, map[string]any) {
-				return v.reader.buildSearchQuery(storage.Filters{}).page(nil, listPageSize)
-			},
+			name:  "Success: the first List page is ordered by an index.",
+			query: planPage(explain(), storage.Filters{}, false),
+			named: firstPage,
 		},
 		{
-			name: "Success: a later List page is ordered by an index.",
-			build: func() (string, []any, map[string]any) {
-				return v.reader.buildSearchQuery(storage.Filters{}).page(cursor, listPageSize)
-			},
+			name:  "Success: a later List page is ordered by an index.",
+			query: planPage(explain(), storage.Filters{}, true),
+			named: nextPage,
 		},
 		{
-			name: "Success: a later Search page by status is ordered by an index.",
-			build: func() (string, []any, map[string]any) {
-				return v.reader.buildSearchQuery(byStatus).page(cursor, listPageSize)
-			},
+			name:  "Success: a later Search page by status is ordered by an index.",
+			query: planPage(explain(), byStatus, true),
+			named: nextPage,
 		},
 	}
-	for _, q := range deleteByPlanID {
+	for _, table := range planChildTables {
 		tests = append(tests, test{
-			name:  fmt.Sprintf("Success: %q finds its rows by an index.", q),
-			build: func() (string, []any, map[string]any) { return q, nil, planID },
+			name:  fmt.Sprintf("Success: Delete finds its %s rows by an index.", table),
+			query: deleteByPlanID(explain(), table),
+			named: planID,
 		})
 	}
 
@@ -634,11 +642,14 @@ func TestQueriesUseIndex(t *testing.T) {
 	defer v.pool.Put(conn)
 
 	for _, test := range tests {
-		query, args, named := test.build()
+		query, args, err := test.query.Build()
+		if err != nil {
+			t.Fatalf("TestQueriesUseIndex(%s): Build: %s", test.name, err)
+		}
 		var plan []string
-		err := sqlitex.Execute(conn, "EXPLAIN QUERY PLAN "+query, &sqlitex.ExecOptions{
+		err = sqlitex.Execute(conn, query, &sqlitex.ExecOptions{
 			Args:  args,
-			Named: named,
+			Named: test.named,
 			ResultFunc: func(stmt *sqlite.Stmt) error {
 				plan = append(plan, stmt.ColumnText(3))
 				return nil
@@ -784,9 +795,12 @@ func TestSearchByIDs(t *testing.T) {
 	group := mustUUID()
 	var inGroup, other []uuid.UUID
 	submitTime := time.Now().UTC()
-	for i := 0; i < listPageSize+1; i++ {
+	for i := 0; i < listPageSize+2; i++ {
 		plan := createTestPlan(t, submitTime)
 		plan.GroupID = group
+		if i == 0 {
+			plan.State.Set(workflow.State{Status: workflow.Completed})
+		}
 		if err := v.Create(t.Context(), plan); err != nil {
 			t.Fatalf("TestSearchByIDs: Create: %s", err)
 		}
@@ -819,6 +833,15 @@ func TestSearchByIDs(t *testing.T) {
 			name:    "Success: search by plan IDs and group ID returns the plans that match both.",
 			filters: storage.Filters{ByIDs: []uuid.UUID{inGroup[1], other[1]}, ByGroupIDs: []uuid.UUID{group}},
 			want:    []uuid.UUID{inGroup[1]},
+		},
+		{
+			name: "Success: search combines plan IDs, group IDs, and statuses across pages.",
+			filters: storage.Filters{
+				ByIDs:      append(slices.Clone(inGroup), other[0]),
+				ByGroupIDs: []uuid.UUID{group},
+				ByStatus:   []workflow.Status{workflow.Running},
+			},
+			want: inGroup[1:],
 		},
 	}
 
@@ -1078,7 +1101,12 @@ func corruptColumn(t *testing.T, pool *sqlitex.Pool, obj workflow.Object, column
 	if obj.Type() != workflow.OTPlan {
 		table = objectTables[obj.Type()]
 	}
-	q := fmt.Sprintf("UPDATE %s SET %s = $v WHERE id = $id;", table, column)
+	q, _, err := sqlitex.NewBuilder().
+		Add("UPDATE ").Ident(table).Add(" SET ").Ident(column).Add(" = $v WHERE id = $id;").
+		Build()
+	if err != nil {
+		t.Fatalf("corruptColumn: Build: %s", err)
+	}
 	named := map[string]any{"$id": obj.(ider).GetID().String(), "$v": []byte(`["trunc`)}
 	if err := sqlitex.Execute(conn, q, &sqlitex.ExecOptions{Named: named}); err != nil {
 		t.Fatalf("corruptColumn: %s", err)
@@ -1102,7 +1130,6 @@ func TestPageQuery(t *testing.T) {
 	}
 	defer pool.Put(conn)
 
-	r := reader{}
 	cursor := &listCursor{submitTime: time.Now().UnixNano(), id: mustUUID().String()}
 	byStatus := storage.Filters{ByStatus: []workflow.Status{workflow.Running, workflow.Completed}}
 
@@ -1128,7 +1155,10 @@ func TestPageQuery(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		q := r.buildSearchQuery(test.filters)
+		q, err := buildSearchQuery(test.filters)
+		if err != nil {
+			t.Fatalf("TestPageQuery(%s): buildSearchQuery: %s", test.name, err)
+		}
 		for i, c := range test.cursors {
 			query, args, named := q.page(c, listPageSize)
 			if err := sqlitex.Execute(conn, query, &sqlitex.ExecOptions{Args: args, Named: named}); err != nil {

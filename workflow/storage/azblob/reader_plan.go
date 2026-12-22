@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"reflect"
 
+	"github.com/element-of-surprise/coercion/internal/pluginjson"
 	"github.com/go-json-experiment/json"
 	"github.com/google/uuid"
 	"github.com/gostdlib/base/concurrency/sync"
@@ -152,7 +153,9 @@ func (r reader) rebuildTornPlan(ctx context.Context, id uuid.UUID, pm planMeta, 
 	if err != nil {
 		return nil, err
 	}
-	settleRunningObjects(ctx, plan)
+	if err := settleRunningObjects(ctx, plan); err != nil {
+		return nil, err
+	}
 	return plan, nil
 }
 
@@ -186,16 +189,29 @@ func hasRunningObjects(plan *workflow.Plan) bool {
 // blobs. Those blobs are written one by one and can lag the Plan's final write. Under a Failed or Stopped Plan nothing
 // can still be running, so they take the Plan's status and end time, the same way the engine fails running objects
 // when it gives up on a Plan. Under a Completed Plan that would be a contradiction, so it is logged and left alone.
-func settleRunningObjects(ctx context.Context, plan *workflow.Plan) {
+//
+// A Cancelled Plan is different: cancellation lets work that was already admitted finish and keeps each object's own
+// outcome, so a lagging Running object's real outcome is unknown. Settling it as Cancelled would invent an outcome that
+// a repair could then persist, so a Cancelled Plan with a Running object is a TypeStorageInconsistent error. A Cancelled
+// Plan whose objects all stored a final state is the durable record and is returned as is.
+func settleRunningObjects(ctx context.Context, plan *workflow.Plan) error {
 	ps := plan.State.Get()
 	switch ps.Status {
 	case workflow.Failed, workflow.Stopped:
 		walk.SettleRunning(plan, ps.Status, ps.End)
+	case workflow.Cancelled:
+		for item := range walk.RunningObjects(plan) {
+			return errors.ErrStorageInconsistent(
+				ctx,
+				fmt.Errorf("plan(%s) is Cancelled but its %v object(%s) is still Running and its outcome was not stored", plan.ID, item.Value.Type(), item.Value.(interface{ GetID() uuid.UUID }).GetID()),
+			)
+		}
 	case workflow.Completed:
 		for item := range walk.RunningObjects(plan) {
 			context.Log(ctx).Warn(fmt.Sprintf("azblob: plan(%s) is Completed but its %v object is still Running", plan.ID, item.Value.Type()))
 		}
 	}
+	return nil
 }
 
 func (r reader) fetchPlanEntryMeta(ctx context.Context, id uuid.UUID) (planMeta, error) {
@@ -553,7 +569,7 @@ func (r reader) fixActions(ctx context.Context, plan *workflow.Plan) error {
 
 		// Fix Action.Req
 		if action.Req != nil {
-			reqBytes, err := json.Marshal(action.Req)
+			reqBytes, err := json.Marshal(action.Req, pluginjson.LegacyFormatTags())
 			if err != nil {
 				return fmt.Errorf("failed to marshal req: %w", err)
 			}
@@ -561,11 +577,11 @@ func (r reader) fixActions(ctx context.Context, plan *workflow.Plan) error {
 			req := plug.Request()
 			if req != nil {
 				if reflect.TypeOf(req).Kind() != reflect.Pointer {
-					if err := json.Unmarshal(reqBytes, &req); err != nil {
+					if err := json.Unmarshal(reqBytes, &req, pluginjson.LegacyFormatTags()); err != nil {
 						return errUndecodable(ctx, fmt.Sprintf("action(%s) request", action.ID), err)
 					}
 				} else {
-					if err := json.Unmarshal(reqBytes, req); err != nil {
+					if err := json.Unmarshal(reqBytes, req, pluginjson.LegacyFormatTags()); err != nil {
 						return errUndecodable(ctx, fmt.Sprintf("action(%s) request", action.ID), err)
 					}
 				}
@@ -579,7 +595,7 @@ func (r reader) fixActions(ctx context.Context, plan *workflow.Plan) error {
 		attempts := action.Attempts.Get()
 		for i := range attempts {
 			if attempts[i].Resp != nil {
-				respBytes, err := json.Marshal(attempts[i].Resp)
+				respBytes, err := json.Marshal(attempts[i].Resp, pluginjson.LegacyFormatTags())
 				if err != nil {
 					return fmt.Errorf("failed to marshal attempt resp: %w", err)
 				}
@@ -587,11 +603,11 @@ func (r reader) fixActions(ctx context.Context, plan *workflow.Plan) error {
 				resp := plug.Response()
 				if resp != nil {
 					if reflect.TypeOf(resp).Kind() != reflect.Pointer {
-						if err := json.Unmarshal(respBytes, &resp); err != nil {
+						if err := json.Unmarshal(respBytes, &resp, pluginjson.LegacyFormatTags()); err != nil {
 							return errUndecodable(ctx, fmt.Sprintf("action(%s) attempt response", action.ID), err)
 						}
 					} else {
-						if err := json.Unmarshal(respBytes, resp); err != nil {
+						if err := json.Unmarshal(respBytes, resp, pluginjson.LegacyFormatTags()); err != nil {
 							return errUndecodable(ctx, fmt.Sprintf("action(%s) attempt response", action.ID), err)
 						}
 					}

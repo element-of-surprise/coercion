@@ -8,6 +8,7 @@ import (
 	"time"
 
 	workstream "github.com/element-of-surprise/coercion"
+	"github.com/element-of-surprise/coercion/internal/etoe/internal/recoverytest"
 	"github.com/element-of-surprise/coercion/workflow"
 	"github.com/element-of-surprise/coercion/workflow/builder"
 	"github.com/element-of-surprise/coercion/workflow/storage/azblob"
@@ -41,15 +42,28 @@ func TestStorageRecovery(t *testing.T) {
 
 	initGlobals()
 
-	// For azblob, insert an old running plan (2 days + 1 hour old) directly via the vault.
-	// This plan should NOT be recovered because it's outside the retention period.
+	if childID, root := recoverytest.ChildArgs(t); childID != uuid.Nil {
+		store := vault
+		if *vaultType == "sqlite" {
+			store = recoverytest.OpenSQLite(t, ctx, root, reg)
+		}
+		recoverytest.RunChild(t, ctx, store, reg, childID)
+		return
+	}
+
+	// A plan outside Blob storage's retention period must not be recovered.
 	var oldPlanID uuid.UUID
 	if *vaultType == "azblob" {
 		oldPlanID = insertOldRunningPlan(t, ctx)
 	}
 
-	// Create initial workstream
-	ws, err := workstream.New(ctx, reg, vault)
+	var root string
+	store := vault
+	if *vaultType == "sqlite" {
+		root = t.TempDir()
+		store = recoverytest.OpenSQLite(t, ctx, root, reg)
+	}
+	ws, err := workstream.New(ctx, reg, store, workstream.WithNoRecovery())
 	if err != nil {
 		t.Fatalf("Failed to create workstream: %v", err)
 	}
@@ -65,99 +79,27 @@ func TestStorageRecovery(t *testing.T) {
 		t.Fatalf("Failed to submit plan: %v", err)
 	}
 
-	log.Printf("Submitted plan with ID: %s", planID)
-
-	// Create a cancellable context for plan execution
-	executionCtx, cancelExecution := context.WithCancel(ctx)
-
-	// Start plan with the cancellable execution context
-	if err := ws.Start(executionCtx, planID); err != nil {
-		t.Fatalf("Failed to start plan %s: %v", planID, err)
-	}
-	log.Printf("Started plan %s, waiting for execution to begin...", planID)
-
-	time.Sleep(5 * time.Second)
-
-	status := ws.Status(ctx, planID, 1*time.Second)
-
-	var lastResult *workflow.Plan
-	for result := range status {
-		if result.Err != nil {
-			t.Fatalf("Error in status stream: %v", result.Err)
-		}
-		lastResult = result.Data
-		break // Just get the first status update
-	}
-
-	pConfig.Print("Workflow result: \n", lastResult)
-
-	if lastResult.State.Get().Status != workflow.Running {
-		t.Fatalf("Expected plan to be running, got status: %s", lastResult.State.Get().Status)
-	}
-
-	log.Println("Plan is running, now simulating crash by canceling execution context...")
-
-	// Simulate a crash by canceling the execution context first
-	cancelExecution()
-
-	// Wait a moment for the cancellation to take effect
-	time.Sleep(1 * time.Second)
-
-	// Then close the vault to simulate an abrupt shutdown. We don't do this
-	// for sqlite since it's in-memory and would lose all data.
-	if *vaultType != "sqlite" {
+	start := recoverytest.Crash(t, store, root, planID)
+	if *vaultType == "sqlite" {
+		store = recoverytest.OpenSQLite(t, ctx, root, reg)
+	} else {
 		if err := vault.Close(ctx); err != nil {
-			log.Printf("Warning: Error closing vault: %v", err)
+			t.Fatalf("failed to close vault after crash: %v", err)
 		}
-	}
-
-	// Simulate system restart by creating new vault and workstream
-	log.Println("Simulating system restart - creating new vault and workstream...")
-
-	time.Sleep(5 * time.Second)
-
-	if *vaultType != "sqlite" {
-		log.Println("recreating vault after simulated crash...")
 		if err = createVault(ctx); err != nil {
 			t.Fatalf("Failed to recreate vault after simulated crash: %v", err)
 		}
+		store = vault
 	}
 
-	log.Println("looking for plan: ", planID)
-	log.Printf("vault is type: %T", vault)
-	ch, err := vault.List(ctx, -1)
-	if err != nil {
-		t.Fatalf("Failed to list plans in vault after recreation: %v", err)
-	}
-	for p := range ch {
-		log.Printf("Found plan in vault: %s|%s", p.Result.ID, p.Result.State.Status)
-	}
-	log.Println("reading plan from vault...")
-	if p, err := vault.Read(ctx, planID); err == nil {
-		pConfig.Print("Plan in vault: \n", p)
-	} else {
-		t.Fatalf("Failed to read plan from vault after recreation: %v", err)
-	}
-
-	log.Println("now creating new workstream for recovery...")
-	// Create new workstream for recovery
-	// This should rerun recovery.
-	recoveryWS, err := workstream.New(ctx, reg, vault)
+	recoveryWS, err := workstream.New(ctx, reg, store)
 	if err != nil {
 		t.Fatalf("Failed to create recovery workstream: %v", err)
 	}
-
-	log.Println("Recovery workstream created, attempting to recover plan(5 minute sleep)...")
-	time.Sleep(5 * time.Minute)
-
-	// Start plan again after recovery, if there is still work to be done.
-	if err := recoveryWS.Start(ctx, planID); err != nil {
-		t.Fatalf("Failed to start plan %s: %v", planID, err)
-	}
-	log.Printf("Started plan %s after restart", planID)
-
-	log.Println("Waiting for recovered plan to complete...")
-	result, err := recoveryWS.Wait(ctx, planID)
+	recoverytest.WaitForRestart(t, store, planID, start)
+	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	result, err := recoveryWS.Wait(waitCtx, planID)
 	if err != nil {
 		t.Fatalf("Failed to wait for recovered plan: %v", err)
 	}
@@ -243,8 +185,8 @@ func createLongRunningPlan() (*workflow.Plan, error) {
 				Name:    "long-action",
 				Descr:   "Long-running action for recovery testing",
 				Plugin:  testplugin.Name,
-				Timeout: 7 * time.Minute,                                     // Timeout for the long-running action
-				Req:     testplugin.Req{Sleep: 5 * time.Minute, Arg: "long"}, // 30 second sleep (shortened for testing)
+				Timeout: time.Minute,
+				Req:     testplugin.Req{Sleep: 30 * time.Second, Arg: "long"},
 			},
 			{
 				Name:    "final-action",

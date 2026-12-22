@@ -40,9 +40,20 @@ type Data struct {
 	// RecoveryStarted is reported once recovery has finished updating the data store with the fixed state of the
 	// Plan and is off to execute the next state, or with the error that stopped it. nil when not recovering.
 	RecoveryStarted *Started
+	// Cancellation is the run's stop signal. It is shared with the run's owner, which requests it. nil means a request
+	// can never arrive.
+	Cancellation *Cancellation
+	// TerminalStored is set by End once it has written every object of the Plan and then the Plan in its final state.
+	// It stays false on every other way out of the run, including a final write that failed, whose error End returns.
+	TerminalStored bool
 
 	// recovered indicates whether we are recovering a Plan after a crash.
 	recovered bool
+	// cancelled is true once cancellation kept work from running: a Block from being entered, a sequence from starting,
+	// or the Plan's checks from finishing. Recovery also sets it for a Plan with a stored Cancelled block or with
+	// deferred work begun while blocks were left (see Recovery). It is kept apart from err, which only holds genuine
+	// failures.
+	cancelled bool
 
 	// blocks is a list of blocks that are being executed. These are removed as each block is completed.
 	blocks []block
@@ -50,6 +61,10 @@ type Data struct {
 	contCancel context.CancelFunc
 	// contCheckResult is the channel that will receive the result of the continuous check for the Plan.
 	contCheckResult chan error
+	// interruptContChecks interrupts the pass of the Plan's ContChecks in flight (see actions.WithInterrupt). It is set
+	// when PlanStartContChecks starts them, and only cancelRun calls it, once no admitted work is left for them to
+	// guard. It may be called more than once.
+	interruptContChecks func()
 	// stopHeartbeat stops the heartbeat startHeartbeat started and waits for it to exit. nil if none was started.
 	stopHeartbeat func()
 	// cut are the actions of the recovered block in blocks[0] that the crash cut mid-attempt after the Plan's ContChecks
@@ -120,6 +135,11 @@ type States struct {
 	// testActionRunner is the function that runs an action. If set, runAction calls this and returns.
 	// We use this to fake out the action runner in tests.
 	testActionRunner actionRunner
+	// testTimer, if set, replaces the timer delay waits on. It returns the channel that fires when d has passed and a
+	// function that stops the timer.
+	testTimer func(d time.Duration) (<-chan time.Time, func())
+	// testBeforeAdmit, if set, is called when a Block's EntranceDelay has ended, before the Block is admitted.
+	testBeforeAdmit func()
 }
 
 // New creates a new States statemachine. maxLastUpdate is how long a Plan may go without an update before recovery
@@ -260,8 +280,14 @@ func (s *States) PlanBypassChecks(req statemachine.Request[Data]) statemachine.R
 		req.Next = s.PlanPreChecks
 		return req
 	}
+	if s.cancelledBeforeBlock(req) {
+		return s.cancelRun(req)
+	}
 
-	skip := s.runBypasses(req.Ctx, req.Data.Plan.BypassChecks)
+	skip := s.runBypasses(s.beforeBlockCtx(req), req.Data.Plan.BypassChecks)
+	if checksCancelled(req.Data.Plan.BypassChecks) {
+		return s.cancelRun(req)
+	}
 	if skip {
 		if req.Data.contCheckResult != nil {
 			close(req.Data.contCheckResult)
@@ -285,9 +311,17 @@ func (s *States) PlanPreChecks(req statemachine.Request[Data]) statemachine.Requ
 		req.Next = s.PlanStartContChecks
 		return req
 	}
+	if s.cancelledBeforeBlock(req) {
+		return s.cancelRun(req)
+	}
 
-	err := s.runPreChecks(req.Ctx, req.Data.Plan.PreChecks, req.Data.Plan.ContChecks)
+	pre, cont := req.Data.Plan.PreChecks, req.Data.Plan.ContChecks
+	err := s.runPreChecks(s.beforeBlockCtx(req), pre, cont)
 	if err != nil {
+		// Checks a request interrupted are not a failure, but a genuine failure of either wins over it.
+		if !checksFailed(pre) && !checksFailed(cont) && (checksCancelled(pre) || checksCancelled(cont)) {
+			return s.cancelRun(req)
+		}
 		req.Data.err = err
 		req.Next = s.PlanDeferredActions
 		return req
@@ -309,8 +343,53 @@ func (s *States) PlanStartContChecks(req statemachine.Request[Data]) statemachin
 
 	var ctx context.Context
 	ctx, req.Data.contCancel = context.WithCancel(req.Ctx)
-	s.startContChecks(ctx, req.Data.Plan.ContChecks, req.Data.contCheckResult)
+	// Only cancelRun interrupts a pass: one that guards a block's work, or the last block's completion of the Plan, runs
+	// to the end.
+	interrupt := make(chan struct{})
+	req.Data.interruptContChecks = sync.OnceFunc(func() { close(interrupt) })
+	s.startContChecks(actions.WithInterrupt(ctx, interrupt), req.Data.Plan.ContChecks, req.Data.contCheckResult)
 	return req
+}
+
+// cancelledBeforeBlock reports whether a cancellation request keeps the Plan's checks that run before its first block
+// from running: no block is active. A block a recovered Plan had entered keeps them running.
+func (s *States) cancelledBeforeBlock(req statemachine.Request[Data]) bool {
+	return !blockActive(req.Data.Plan) && req.Data.Cancellation.IsRequested()
+}
+
+// beforeBlockCtx returns the Context for the Plan's BypassChecks, PreChecks and the ContChecks pass run with them: a
+// cancellation request interrupts them (see actions.WithInterrupt), unless a block is active.
+func (s *States) beforeBlockCtx(req statemachine.Request[Data]) context.Context {
+	if blockActive(req.Data.Plan) {
+		return req.Ctx
+	}
+	return actions.WithInterrupt(req.Ctx, req.Data.Cancellation.Requested())
+}
+
+// admitted reports whether an object with status has crossed its admission boundary: its transition out of NotStarted.
+// An admitted sequence runs to its end however cancellation goes, so recovery keeps it admitted and ExecuteSequences
+// runs it without being admitted again.
+func admitted(status workflow.Status) bool {
+	return status != workflow.NotStarted
+}
+
+// blockActive reports whether a block of p has been entered and has not finished: it is Running.
+func blockActive(p *workflow.Plan) bool {
+	if p == nil {
+		return false
+	}
+	return slices.ContainsFunc(p.Blocks, func(b *workflow.Block) bool { return b.State.Get().Status == workflow.Running })
+}
+
+// enteredBefore reports whether b is a block the recovered Plan of d had entered before the restart: it is Running.
+func enteredBefore(d Data, b *workflow.Block) bool {
+	return d.recovered && b.State.Get().Status == workflow.Running
+}
+
+// checksCancelled reports whether c was stopped by a cancellation request before it finished. Such checks are not a
+// failure, and the run does not run them again.
+func checksCancelled(c *workflow.Checks) bool {
+	return c != nil && c.State.Get().Status == workflow.Cancelled
 }
 
 // startContChecks runs checks in a loop until ctx is canceled, sending results to results. The loop lives as long as
@@ -352,13 +431,24 @@ func (s *States) ExecuteBlock(req statemachine.Request[Data]) statemachine.Reque
 	// that has already arrived is read: no ContChecks pass is started here.
 	if err := contFailure(req.Data.contCheckResult); err != nil {
 		req.Data.err = err
+		// A block the recovered Plan had entered is active, not untouched: under a cancellation request the sequences it
+		// admitted drain before it fails.
+		if enteredBefore(req.Data, req.Data.blocks[0].block) && req.Data.Cancellation.IsRequested() {
+			req.Next = s.DrainContFailure
+			return req
+		}
 		req.Next = s.PlanDeferredActions
 		return req
 	}
 
 	h := req.Data.blocks[0]
 
+	// write is cleared by the paths that must not write the block: those that leave it NotStarted.
+	write := true
 	defer func() {
+		if !write {
+			return
+		}
 		if err := s.store.UpdateBlock(req.Ctx, h.block); err != nil {
 			log.Fatalf("failed to write Block: %v", err)
 		}
@@ -374,15 +464,40 @@ func (s *States) ExecuteBlock(req statemachine.Request[Data]) statemachine.Reque
 		return req
 	}
 
+	// A recovered block that was Running keeps its start and has had its entrance delay. It goes through its bypass,
+	// pre and continuous checks again like a new block (checks that completed are skipped), so its recovered Running
+	// sequences resume in ExecuteSequences guarded by the continuous checks rather than running unguarded first. It
+	// was entered before, so a cancellation request does not keep it out.
+	entered := enteredBefore(req.Data, h.block)
+
+	// A cancellation request enters no more blocks, including one an earlier bypassed Block would complete at once
+	// below. With no blocks left the Plan went to PlanPostChecks above, so a finished last block still completes the
+	// Plan normally.
+	if !entered && req.Data.Cancellation.IsRequested() {
+		write = false
+		return s.cancelRun(req)
+	}
+
 	// A Block that an earlier bypassed Block bypasses is Completed at once, before its EntranceDelay. As with a
 	// BypassChecks bypass, nothing else in it runs. The earlier Blocks are finished, so recovery decides the same.
 	if bypassedBy(req.Data.Plan, h.block) {
-		now := s.now()
-		state := h.block.State.Get()
-		state.Status = workflow.Completed
-		state.Start = now
-		state.End = now
-		h.block.State.Set(state)
+		complete := func() {
+			now := s.now()
+			state := h.block.State.Get()
+			state.Status = workflow.Completed
+			state.Start = now
+			state.End = now
+			h.block.State.Set(state)
+		}
+		// Completing a block that was not entered is its transition out of NotStarted, so it is admitted like an
+		// entrance: a request made first leaves it NotStarted.
+		switch {
+		case entered:
+			complete()
+		case !req.Data.Cancellation.admit(complete):
+			write = false
+			return s.cancelRun(req)
+		}
 		if h.contCheckResult != nil {
 			close(h.contCheckResult)
 		}
@@ -395,11 +510,11 @@ func (s *States) ExecuteBlock(req statemachine.Request[Data]) statemachine.Reque
 		return req
 	}
 
-	// A recovered block that was Running keeps its start and has had its entrance delay. It goes through its bypass,
-	// pre and continuous checks again like a new block (checks that completed are skipped), so its recovered Running
-	// sequences resume in ExecuteSequences guarded by the continuous checks rather than running unguarded first.
-	if !req.Data.recovered || h.block.GetState().Status != workflow.Running {
-		if err := after(req.Ctx, h.block.EntranceDelay); err != nil {
+	if !entered {
+		// The block is not active until it is admitted, after its EntranceDelay. A cancellation request cuts the delay
+		// short, and admit decides a race between the delay ending and a request: the block is entered only if it is
+		// admitted before the request.
+		if err := s.delay(req.Ctx, h.block.EntranceDelay, req.Data.Cancellation.Requested()); err != nil {
 			state := h.block.State.Get()
 			state.Status = workflow.Stopped
 			h.block.State.Set(state)
@@ -407,13 +522,69 @@ func (s *States) ExecuteBlock(req statemachine.Request[Data]) statemachine.Reque
 			req.Next = s.PlanDeferredActions
 			return req
 		}
-		state := h.block.State.Get()
-		state.Status = workflow.Running
-		state.Start = s.now()
-		h.block.State.Set(state)
+		if s.testBeforeAdmit != nil {
+			s.testBeforeAdmit()
+		}
+		// A Plan ContChecks failure that arrived during the EntranceDelay fails the Plan before the block is entered, as
+		// the check at the top does for one that arrived earlier.
+		if err := contFailure(req.Data.contCheckResult); err != nil {
+			write = false
+			req.Data.err = err
+			req.Next = s.PlanDeferredActions
+			return req
+		}
+		enter := func() {
+			state := h.block.State.Get()
+			state.Status = workflow.Running
+			state.Start = s.now()
+			h.block.State.Set(state)
+		}
+		if !req.Data.Cancellation.admit(enter) {
+			write = false
+			return s.cancelRun(req)
+		}
 	}
 
 	req.Next = s.BlockBypassChecks
+	return req
+}
+
+// cancelRun ends the run's blocks because cancellation was requested. It is called before a block is entered, once
+// the Plan's checks that run before its first block were cut short, or once a block the request left partial has
+// finished. The block in blocks[0], if it was not entered, and every later one stay NotStarted with no start or end,
+// and none of their checks or defers run. No admitted work is left, so the Plan's ContChecks pass in flight is
+// interrupted rather than finished. The ContChecks are stopped and joined, so a genuine failure of theirs still fails
+// the Plan, and the Plan goes on to its deferred work, then End records it Cancelled unless something failed.
+func (s *States) cancelRun(req statemachine.Request[Data]) statemachine.Request[Data] {
+	req.Data.cancelled = true
+	// Stop the loop before interrupting its pass, so no new pass starts after the interrupt.
+	if req.Data.contCancel != nil {
+		req.Data.contCancel()
+	}
+	if req.Data.interruptContChecks != nil {
+		req.Data.interruptContChecks()
+	}
+	req = s.stopPlanContChecks(req)
+	req.Next = s.PlanDeferredActions
+	return req
+}
+
+// stopPlanContChecks stops the Plan's ContChecks, if PlanStartContChecks started them, and waits for them to end. A
+// failure they report becomes req.Data.err unless it already holds one. contCancel is set only when
+// PlanStartContChecks started them; otherwise nothing would ever send on or close the result channel. Draining a
+// channel that was already drained ends at once.
+func (s *States) stopPlanContChecks(req statemachine.Request[Data]) statemachine.Request[Data] {
+	if req.Data.contCancel == nil {
+		return req
+	}
+	req.Data.contCancel()
+	if req.Data.Plan.ContChecks != nil {
+		for err := range req.Data.contCheckResult {
+			if err != nil && req.Data.err == nil {
+				req.Data.err = err
+			}
+		}
+	}
 	return req
 }
 
@@ -505,12 +676,22 @@ func (s *States) BlockStartContChecks(req statemachine.Request[Data]) statemachi
 }
 
 // ExecuteSequences executes the sequences of the current block.
+//
+// A sequence is admitted at its transition to Running (see Cancellation.admit), once it holds a slot of the block's
+// pool. Once cancellation is requested no sequence is admitted: those not started stay NotStarted, and the block is
+// partial. Every sequence admitted before it, and every one a recovered block admitted before a restart, runs to its
+// end with its retries, whatever fails meanwhile, keeping its Start. Without a request, a failure keeps a recovered
+// sequence from resuming and it is settled Failed, as before. A partial block skips its PostChecks and is Cancelled
+// unless something genuinely fails it.
 func (s *States) ExecuteSequences(req statemachine.Request[Data]) statemachine.Request[Data] {
 	h := req.Data.blocks[0]
 	// data is the copy of req.Data the launched sequences poll the continuous checks with.
 	data := req.Data
+	cancellation := req.Data.Cancellation
 
 	failures := atomic.Int64{}
+	// keptOut counts the sequences a cancellation request kept from starting.
+	keptOut := atomic.Int64{}
 
 	for _, seq := range h.block.Sequences {
 		if seq.State.Get().Status == workflow.Failed {
@@ -535,6 +716,17 @@ func (s *States) ExecuteSequences(req statemachine.Request[Data]) statemachine.R
 		return err
 	}
 
+	// rejected returns why seq must not start: the continuous checks failed or the tolerated failures are exceeded.
+	rejected := func(ctx context.Context, seq *workflow.Sequence) error {
+		if err := contFailed(); err != nil {
+			return errors.ErrPlugin(ctx, fmt.Errorf("block(%s) continuous checks failed, sequence(%s) not started: %w", h.block.Name, seq.Name, err))
+		}
+		if s.exceededFailures(h.block, failures.Load()) {
+			return errors.ErrPlugin(ctx, fmt.Errorf("block(%s) has exceeded the tolerated failures, sequence(%s) not started", h.block.Name, seq.Name))
+		}
+		return nil
+	}
+
 	// stopErr is why no more sequences are launched. The sequences already launched still run to completion before
 	// this state returns: the states after it write the block and Plan as final, and a sequence still running would
 	// write after them.
@@ -556,25 +748,45 @@ func (s *States) ExecuteSequences(req statemachine.Request[Data]) statemachine.R
 			break
 		}
 
-		// g.Go blocks until the Limited pool has a free slot, and the continuous checks can fail or a running sequence
-		// can fail while it waits. A sequence counts its failure before it gives its slot back, so checking both again
-		// here, once this sequence holds a slot, keeps any sequence from starting after the continuous checks failed or
-		// the tolerated failures are exceeded.
+		// A sequence that was not admitted is not launched once cancellation is requested. admit below decides for
+		// one launched before that.
+		if !admitted(seqStatus) && cancellation.IsRequested() {
+			keptOut.Add(1)
+			continue
+		}
+
+		// g.Go blocks until the Limited pool has a free slot, and the continuous checks can fail, a running sequence
+		// can fail or cancellation can be requested while it waits. A sequence counts its failure before it gives its
+		// slot back, so checking again here, once this sequence holds a slot, keeps any sequence from starting after
+		// the continuous checks failed, the tolerated failures are exceeded or cancellation was requested.
 		g.Go(
 			context.WithoutCancel(req.Ctx),
 			func(ctx context.Context) error {
-				if err := contFailed(); err != nil {
-					return errors.ErrPlugin(ctx, fmt.Errorf("block(%s) continuous checks failed, sequence(%s) not started: %w", h.block.Name, seq.Name, err))
+				if err := rejected(ctx, seq); err != nil {
+					return err
 				}
-				if s.exceededFailures(h.block, failures.Load()) {
-					return errors.ErrPlugin(ctx, fmt.Errorf("block(%s) has exceeded the tolerated failures, sequence(%s) not started", h.block.Name, seq.Name))
+				// A recovered sequence was admitted before the restart, so it is not admitted again. One a failure
+				// keeps from resuming here is drained below if cancellation was requested.
+				if admitted(seq.State.Get().Status) {
+					err := s.execSeq(ctx, seq)
+					if err != nil {
+						failures.Add(1)
+					}
+					return err
 				}
 
-				err := s.execSeq(ctx, seq)
-				if err != nil {
-					failures.Add(1)
+				// Only the in-memory transition to Running is made under admit, so a request either comes after the
+				// sequence is admitted or keeps it NotStarted. The transition is written and the sequence run after.
+				if !cancellation.admit(func() { s.reserveSeq(seq) }) {
+					keptOut.Add(1)
+					return nil
 				}
-				return err
+				s.writeSeq(ctx, seq)
+				if err := s.runSeq(ctx, seq); err != nil {
+					failures.Add(1)
+					return err
+				}
+				return nil
 			},
 		)
 	}
@@ -596,7 +808,14 @@ func (s *States) ExecuteSequences(req statemachine.Request[Data]) statemachine.R
 	if stopErr == nil && s.exceededFailures(h.block, failures.Load()) {
 		stopErr = errors.ErrPlugin(req.Ctx, fmt.Errorf("block(%s) has exceeded the tolerated failures", h.block.Name))
 	}
+	// A genuine failure wins over a request that kept sequences out.
 	if stopErr != nil {
+		// Without a request, failSequences settles a recovered sequence the failure kept from resuming Failed. A
+		// request drains every admitted sequence instead, whatever failed, so any still Running runs to its end first.
+		// The failure stands either way.
+		if cancellation.IsRequested() {
+			s.drainRunning(context.WithoutCancel(req.Ctx), h.block)
+		}
 		if err := s.failSequences(req.Ctx, h.block); err != nil {
 			log.Fatalf("failed to settle Block sequences: %v", err)
 		}
@@ -606,7 +825,65 @@ func (s *States) ExecuteSequences(req statemachine.Request[Data]) statemachine.R
 		return req
 	}
 
+	// Every sequence that was admitted has finished. If a request kept any from starting the block is partial: it is
+	// Cancelled, its PostChecks are skipped and its DeferredChecks still run. It is written Cancelled before they run,
+	// so recovery finishes them (see FinishCancelledBlock) rather than resuming the block. BlockEnd then ends the run.
+	if keptOut.Load() > 0 {
+		// The work the block's ContChecks guard has drained. Stop and join them before the outcome is decided, so a
+		// genuine failure of theirs still fails the block and no pass of theirs is left Running under the Cancelled
+		// block that is written.
+		if err := joinContChecks(h); err != nil {
+			s.failBlock(h.block)
+			req.Data.err = err
+			req.Next = s.BlockDeferredChecks
+			return req
+		}
+		state := h.block.State.Get()
+		state.Status = workflow.Cancelled
+		h.block.State.Set(state)
+		if err := s.store.UpdateBlock(req.Ctx, h.block); err != nil {
+			log.Fatalf("failed to write Block: %v", err)
+		}
+		req.Data.cancelled = true
+		req.Next = s.BlockDeferredChecks
+		return req
+	}
+
 	req.Next = s.BlockPostChecks
+	return req
+}
+
+// DrainContFailure finishes the block in blocks[0] that the recovered Plan had entered, when a failure of the Plan's
+// ContChecks, in req.Data.err, arrived before ExecuteBlock resumed it and cancellation was requested. Every sequence
+// the block admitted, those still Running, runs all its remaining actions and keeps its Start, whatever fails
+// meanwhile, guarded again by the block's ContChecks (see guards); no sequence that never started is started. The
+// Plan's ContChecks ended their loop with the failure and are not started again. The block's ContChecks are stopped and
+// joined before the block is written Failed, as ExecuteSequences fails an active block once the Plan's ContChecks fail.
+// The failure stands, and so the Plan's reason is FRContCheck, unless the block's ContChecks fail while guarding the
+// drain: as BlockEnd takes it, theirs is then the block's error. The block then goes on through BlockDeferredChecks
+// and BlockEnd.
+func (s *States) DrainContFailure(req statemachine.Request[Data]) statemachine.Request[Data] {
+	if guards(req.Data.blocks[0].block.ContChecks) {
+		req = s.BlockStartContChecks(req)
+	}
+	h := req.Data.blocks[0]
+
+	// As in ExecuteSequences, the work runs to completion whatever happens to req.Ctx: the states after this one write
+	// the block as final, and work still running would write after them.
+	ctx := context.WithoutCancel(req.Ctx)
+	s.drainRunning(ctx, h.block)
+	if err := joinContChecks(h); err != nil {
+		req.Data.err = err
+	}
+
+	if err := s.failSequences(ctx, h.block); err != nil {
+		log.Fatalf("failed to settle Block sequences: %v", err)
+	}
+	s.failBlock(h.block)
+	if err := s.store.UpdateBlock(req.Ctx, h.block); err != nil {
+		log.Fatalf("failed to write Block: %v", err)
+	}
+	req.Next = s.BlockDeferredChecks
 	return req
 }
 
@@ -694,6 +971,22 @@ func (s *States) seqsDone(b *workflow.Block) bool {
 		}
 	}
 	return !s.exceededFailures(b, failures)
+}
+
+// joinContChecks stops the ContChecks of h, if BlockStartContChecks started them, and waits for them to end; a pass in
+// flight runs to its end. It returns the first failure they report. BlockEnd then finds them stopped.
+func joinContChecks(h block) error {
+	if h.contCancel == nil {
+		return nil
+	}
+	h.contCancel()
+	var first error
+	for err := range h.contCheckResult {
+		if err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
 }
 
 // failBlock sets b to Failed.
@@ -815,6 +1108,9 @@ func (s *States) BlockEnd(req statemachine.Request[Data]) statemachine.Request[D
 					break
 				}
 			}
+			if err == nil && h.block.State.Get().Status == workflow.Running {
+				err = s.firstContPass(req.Ctx, h.block.ContChecks)
+			}
 			if err != nil {
 				s.failBlock(h.block)
 				req.Data.err = err
@@ -823,17 +1119,25 @@ func (s *States) BlockEnd(req statemachine.Request[Data]) statemachine.Request[D
 			}
 		}
 
-		if h.block.State.Get().Status == workflow.Running {
+		switch h.block.State.Get().Status {
+		case workflow.Running:
 			state := h.block.State.Get()
 			state.Status = workflow.Completed
 			h.block.State.Set(state)
-		} else {
+		case workflow.Cancelled:
+			// A cancellation request left the block partial (see ExecuteSequences). It keeps its Cancelled state, and no
+			// later block is entered: with no ExitDelay or Plan PostChecks, a partial last block does not complete the
+			// Plan normally.
+			return s.cancelRun(req)
+		default:
 			s.failBlock(h.block)
 			req.Next = s.PlanDeferredActions
 			return req
 		}
 
-		if err := after(req.Ctx, h.block.ExitDelay); err != nil {
+		// A cancellation request cuts the ExitDelay short. The block keeps its Completed result, and ExecuteBlock enters
+		// no later block; a finished last block still completes the Plan normally.
+		if err := s.delay(req.Ctx, h.block.ExitDelay, req.Data.Cancellation.Requested()); err != nil {
 			state := h.block.State.Get()
 			state.Status = workflow.Stopped
 			h.block.State.Set(state)
@@ -876,10 +1180,20 @@ func (s *States) PlanPostChecks(req statemachine.Request[Data]) statemachine.Req
 				return req
 			}
 		}
+		if err := s.firstContPass(req.Ctx, req.Data.Plan.ContChecks); err != nil {
+			req.Data.err = err
+			return req
+		}
 	}
 	// A recovered Plan whose ContChecks had failed goes on to its deferred work once FinishCutBlock and BlockEnd finish
 	// the block they cut short. Its PostChecks do not run, as the drain above returns on that failure in a live run.
 	if checksFailed(req.Data.Plan.ContChecks) {
+		return req
+	}
+	// A recovered Plan with a block that cancellation left partial does not complete normally, though its later blocks
+	// ran: as in a live run, where cancelRun stops the Plan's ContChecks, its PostChecks and a pass the crash cut short
+	// do not run.
+	if req.Data.cancelled {
 		return req
 	}
 	// A recovered Plan whose blocks were all done has no ContChecks loop to drain, but a pass the crash cut short was
@@ -954,7 +1268,7 @@ func (s *States) PlanDeferredActions(req statemachine.Request[Data]) statemachin
 	}
 
 	failed := planHasFailed(req.Data.Plan, req.Data.err)
-	batches := selectDeferredBatches(da.DeferredBatches, failed)
+	batches := selectDeferredBatches(da.DeferredBatches, failed, req.Data.cancelled)
 
 	failElementTripped := s.runDeferredActions(req.Ctx, batches)
 
@@ -970,9 +1284,9 @@ func (s *States) PlanDeferredActions(req statemachine.Request[Data]) statemachin
 }
 
 // selectDeferredBatches filters batches whose When matches the plan outcome.
-// Always batches always run; OnSuccess runs only if !failed; OnFailure only if failed.
-// Order is preserved.
-func selectDeferredBatches(batches []*workflow.DeferBatch, failed bool) []*workflow.DeferBatch {
+// Always batches always run; OnSuccess runs only if neither failed nor cancelled; OnFailure only if failed. A failure
+// wins over cancellation, and cancellation alone selects only Always batches. Order is preserved.
+func selectDeferredBatches(batches []*workflow.DeferBatch, failed, cancelled bool) []*workflow.DeferBatch {
 	if len(batches) == 0 {
 		return nil
 	}
@@ -982,7 +1296,7 @@ func selectDeferredBatches(batches []*workflow.DeferBatch, failed bool) []*workf
 		case workflow.Always:
 			out = append(out, b)
 		case workflow.OnSuccess:
-			if !failed {
+			if !failed && !cancelled {
 				out = append(out, b)
 			}
 		case workflow.OnFailure:
@@ -1013,37 +1327,22 @@ func planHasFailed(p *workflow.Plan, reqErr error) bool {
 }
 
 // End is the final state of the state machine. This is always the last state, regardless of errors.
-// This will do the calculations of the final state of the Plan.
+// This will do the calculations of the final state of the Plan and write it. TerminalStored is set once every object
+// of the Plan and then the Plan are written. A failed write ends the run with its error, joined before any failure the
+// Plan had, and leaves TerminalStored false.
 func (s *States) End(req statemachine.Request[Data]) statemachine.Request[Data] {
 	plan := req.Data.Plan
-	defer func() {
-		state := plan.State.Get()
-		state.End = s.now()
-		plan.State.Set(state)
-		s.writeEverything(req.Ctx, plan)
-	}()
 
 	// PlanPostChecks stops and drains the Plan's ContChecks, but every failure path skips it. Stop them here too and
 	// wait for them: a pass runs detached from cancellation, so one in flight would still be setting the ContChecks'
-	// state while the final state is worked out and would write after writeEverything. contCancel is set only when
-	// PlanStartContChecks started them; otherwise nothing would ever send on or close the result channel. Draining a
-	// channel PlanPostChecks already drained ends at once.
-	if req.Data.contCancel != nil {
-		req.Data.contCancel()
-		if req.Data.Plan.ContChecks != nil {
-			for err := range req.Data.contCheckResult {
-				if err != nil && req.Data.err == nil {
-					req.Data.err = err
-				}
-			}
-		}
-	}
+	// state while the final state is worked out and would write after writeEverything.
+	req = s.stopPlanContChecks(req)
 
 	// Stop the heartbeat only now: the Plan is still Running while an in-flight ContChecks pass is drained above, which
 	// may take a while, and a heartbeat that stopped first would let a restart age the Plan out as abandoned. It must
-	// stop before the final state is worked out below and written by the deferred writeEverything, so no heartbeat
-	// write lands after them. stopHeartbeat is nil when Recovery sent the Plan straight here because it was already
-	// finished or had nothing left to run.
+	// stop before the final state is worked out below and written by writeEverything, so no heartbeat write lands
+	// after them. stopHeartbeat is nil when Recovery sent the Plan straight here because it was already finished or had
+	// nothing left to run.
 	if req.Data.stopHeartbeat != nil {
 		req.Data.stopHeartbeat()
 	}
@@ -1064,19 +1363,35 @@ func (s *States) End(req statemachine.Request[Data]) statemachine.Request[Data] 
 		req.Err = req.Data.err
 	}
 
+	state := plan.State.Get()
+	state.End = s.now()
+	plan.State.Set(state)
+	// The run's outcome is not final until it is stored, so a failed write is returned with the run's error, if any,
+	// and TerminalStored stays false.
+	if err := s.writeEverything(req.Ctx, plan); err != nil {
+		var stored error = errors.E(req.Ctx, errors.CatInternal, errors.TypeStorageUpdate, fmt.Errorf("plan(%s) final state not stored: %w", plan.ID, err))
+		if req.Err != nil {
+			stored = errors.Join(stored, req.Err)
+		}
+		req.Err = stored
+		return req
+	}
+	req.Data.TerminalStored = true
 	return req
 }
 
-func (s *States) writeEverything(ctx context.Context, plan *workflow.Plan) {
+// writeEverything writes every object of plan, then plan itself, so a stored terminal Plan always has its objects
+// stored. It returns the first write that failed.
+func (s *States) writeEverything(ctx context.Context, plan *workflow.Plan) error {
 	ctx = context.WithoutCancel(ctx)
 	// With no snapshot, every object counts as changed and is written.
 	if err := s.store.UpdateChanges(ctx, plan, nil); err != nil {
-		log.Fatalf("failed to write Plan objects: %v", err)
+		return fmt.Errorf("failed to write Plan objects: %w", err)
 	}
-
 	if err := s.store.UpdatePlan(ctx, plan); err != nil {
-		log.Fatalf("failed to write Plan: %v", err)
+		return fmt.Errorf("failed to write Plan: %w", err)
 	}
+	return nil
 }
 
 // bypassedBy reports whether a Block that b lists in BypassIfBypassed was bypassed.
@@ -1141,9 +1456,20 @@ func (s *States) runContChecks(ctx context.Context, checks *workflow.Checks, res
 		delay = time.Nanosecond
 	}
 
+	// A worker stopped before it ran starts no pass: a pass is detached from ctx once started, so starting one after a
+	// stop would leave plugin work running past the drain that stopped it. A drain on a success path runs the first
+	// pass itself if it finds the checks NotStarted (see firstContPass).
+	if ctx.Err() != nil {
+		return
+	}
+
 	// Run checks immediately on start to ensure they transition to Running state,
 	// even if the plan completes before the first ticker fires.
 	err := s.runChecksOnce(context.WithoutCancel(ctx), checks)
+	// A pass an interrupt cut short is not a failure, and only cancelRun interrupts one, once the loop is stopped.
+	if checksCancelled(checks) {
+		return
+	}
 	sendContResult(resultCh, err)
 	if err != nil {
 		return
@@ -1159,11 +1485,24 @@ func (s *States) runContChecks(ctx context.Context, checks *workflow.Checks, res
 			return
 		}
 		err := s.runChecksOnce(context.WithoutCancel(ctx), checks)
+		if checksCancelled(checks) {
+			return
+		}
 		sendContResult(resultCh, err)
 		if err != nil {
 			return
 		}
 	}
+}
+
+// firstContPass runs once, to completion, the first ContChecks pass of a loop that was stopped before it ran one, so
+// checks drained on a success path have run at least once, as they do when the loop's first pass starts before the
+// stop. checks that ran are left alone.
+func (s *States) firstContPass(ctx context.Context, checks *workflow.Checks) error {
+	if !contPassCut(checks) {
+		return nil
+	}
+	return s.runChecksOnce(context.WithoutCancel(ctx), checks)
 }
 
 // sendContResult sends a ContChecks result on ch, which must have a buffer of one and runContChecks as its only
@@ -1209,7 +1548,7 @@ func (s *States) runChecksOnce(ctx context.Context, checks *workflow.Checks) err
 
 	if err := s.runActionsParallel(ctx, checks.Actions); err != nil {
 		state := checks.State.Get()
-		state.Status = workflow.Failed
+		state.Status = interruptedStatus(checks.Actions)
 		checks.State.Set(state)
 		return err
 	}
@@ -1217,6 +1556,25 @@ func (s *States) runChecksOnce(ctx context.Context, checks *workflow.Checks) err
 	state.Status = workflow.Completed
 	checks.State.Set(state)
 	return nil
+}
+
+// interruptedStatus is the status of Checks whose actions did not all complete: Cancelled if an interrupt stopped
+// one of them (see actions.WithInterrupt) and none failed, as a genuine failure wins over cancellation, otherwise
+// Failed.
+func interruptedStatus(actions []*workflow.Action) workflow.Status {
+	cancelled := false
+	for _, a := range actions {
+		switch a.State.Get().Status {
+		case workflow.Failed:
+			return workflow.Failed
+		case workflow.Cancelled:
+			cancelled = true
+		}
+	}
+	if cancelled {
+		return workflow.Cancelled
+	}
+	return workflow.Failed
 }
 
 // runActionsParallel runs a list of actions in parallel.
@@ -1271,13 +1629,64 @@ func (s *States) execSeq(ctx context.Context, seq *workflow.Sequence) error {
 		return errors.E(ctx, errors.CatInternal, errors.TypeBug, fmt.Errorf("sequence %s is already failed, but has no failed action", seq.Name))
 	}
 
+	// A recovered Running sequence was admitted before the restart: it keeps its Start and is not written again
+	// until it ends.
+	if seq.State.Get().Status != workflow.Running {
+		s.startSeq(ctx, seq)
+	}
+	return s.runActions(ctx, seq)
+}
+
+// drainRunning runs every sequence of b still Running to its end, as many at once as b allows, whatever fails
+// meanwhile. A recovered sequence keeps its Start.
+func (s *States) drainRunning(ctx context.Context, b *workflow.Block) {
+	g := context.Pool(ctx).Limited(ctx, "drainRunning", b.Concurrency).Group()
+	for _, seq := range b.Sequences {
+		if !isRunning(seq) {
+			continue
+		}
+		g.Go(ctx, func(ctx context.Context) error {
+			return s.runSeq(ctx, seq)
+		})
+	}
+	// Each sequence's state is the source of truth, so the error is not needed.
+	_ = g.Wait(ctx)
+}
+
+// startSeq admits seq, which is not Running, and writes it Running.
+func (s *States) startSeq(ctx context.Context, seq *workflow.Sequence) {
+	s.reserveSeq(seq)
+	s.writeSeq(ctx, seq)
+}
+
+// reserveSeq sets seq Running from now, in memory only.
+func (s *States) reserveSeq(seq *workflow.Sequence) {
 	state := seq.State.Get()
 	state.Status = workflow.Running
 	state.Start = s.now()
 	seq.State.Set(state)
+}
+
+// writeSeq writes seq.
+func (s *States) writeSeq(ctx context.Context, seq *workflow.Sequence) {
 	if err := s.store.UpdateSequence(ctx, seq); err != nil {
 		log.Fatalf("failed to write Sequence: %v", err)
 	}
+}
+
+// runSeq runs the actions of seq, which startSeq admitted, and writes its end.
+func (s *States) runSeq(ctx context.Context, seq *workflow.Sequence) error {
+	defer func() {
+		if err := s.store.UpdateSequence(ctx, seq); err != nil {
+			log.Fatalf("failed to write Sequence: %v", err)
+		}
+	}()
+	return s.runActions(ctx, seq)
+}
+
+// runActions runs the actions of the Running seq in order and ends it: Failed at its first failed action, otherwise
+// Completed. The caller writes it.
+func (s *States) runActions(ctx context.Context, seq *workflow.Sequence) error {
 	defer func() {
 		state := seq.State.Get()
 		state.End = s.now()
@@ -1293,7 +1702,7 @@ func (s *States) execSeq(ctx context.Context, seq *workflow.Sequence) error {
 		}
 	}
 
-	state = seq.State.Get()
+	state := seq.State.Get()
 	state.Status = workflow.Completed
 	seq.State.Set(state)
 	return nil
@@ -1432,17 +1841,30 @@ func isType(a, b any) bool {
 	return reflect.TypeOf(a) == reflect.TypeOf(b)
 }
 
-func after(ctx context.Context, d time.Duration) error {
+// delay waits out d before an object is admitted. It returns ctx's error if ctx ends first, including when the timer
+// fires as ctx ends. A cancellation request, signalled by cancelled closing, ends the wait early with no error; the
+// caller decides what it means for the object. A nil cancelled never ends it. It does not wait when d is not positive.
+func (s *States) delay(ctx context.Context, d time.Duration, cancelled <-chan struct{}) error {
 	if d <= 0 {
 		return nil
 	}
 
-	t := time.NewTimer(d)
-	defer t.Stop()
-
-	// A timer that fired as ctx ended still means ctx ended, so only a clean receive lets the caller go on.
-	if _, r := chans.Get(ctx, t.C); r != chans.ResultOK {
-		return ctx.Err()
+	var fired <-chan time.Time
+	var stop func()
+	if s.testTimer != nil {
+		fired, stop = s.testTimer(d)
+	} else {
+		t := time.NewTimer(d)
+		fired, stop = t.C, func() { t.Stop() }
 	}
-	return nil
+	defer stop()
+
+	select {
+	case <-fired:
+	case <-cancelled:
+	case <-ctx.Done():
+	}
+	// A timer or request that became ready as ctx ended still means ctx ended, so the select's random pick does not
+	// decide this.
+	return ctx.Err()
 }

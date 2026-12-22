@@ -86,8 +86,8 @@ func isRetriableError(err error) bool {
 
 // unmarshalDoc decodes a stored document into v. A decode failure is marked permanent: retrying a read returns the
 // same bytes, so it can never succeed.
-func unmarshalDoc(data []byte, v any) error {
-	if err := json.Unmarshal(data, v); err != nil {
+func unmarshalDoc(data []byte, v any, opts ...json.Options) error {
+	if err := json.Unmarshal(data, v, opts...); err != nil {
 		return fmt.Errorf("couldn't decode document: %w: %w", err, errors.ErrPermanent)
 	}
 	return nil
