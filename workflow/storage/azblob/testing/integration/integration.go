@@ -141,8 +141,7 @@ func main() {
 		fatalErr(logger, "Failed to read plan entry: %v", err)
 	}
 
-	// creator will set to zero time
-	if diff := prettyConfig.Compare(plan, result); diff != "" {
+	if diff := comparePlans(plan, result); diff != "" {
 		fatalErr(logger, "before update: mismatch in submitted and returned plan with ID %s: returned plan: -want/+got:\n%s", plan.ID, diff)
 	}
 
@@ -157,10 +156,18 @@ func main() {
 	if err != nil {
 		fatalErr(logger, "Failed to read plan entry: %v", err)
 	}
-	if diff := prettyConfig.Compare(plan, result); diff != "" {
+	if diff := comparePlans(plan, result); diff != "" {
 		fatalErr(logger, "after update: mismatch in submitted and returned plan with ID %s: returned plan: -want/+got:\n%s", plan.ID, diff)
 	}
 	log.Println("Integration test completed successfully.")
+}
+
+func comparePlans(want, got *workflow.Plan) string {
+	// Plan.Equal treats nil and empty metadata as equal.
+	if len(want.Meta) == 0 && len(got.Meta) == 0 {
+		got.Meta = want.Meta
+	}
+	return prettyConfig.Compare(want, got)
 }
 
 // msiCred returns a managed identity credential.
